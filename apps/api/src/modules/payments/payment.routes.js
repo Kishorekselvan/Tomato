@@ -1,9 +1,8 @@
 import { Router } from 'express';
 import { asyncHandler } from '../../shared/asyncHandler.js';
-import { validate } from '../../shared/validate.js';
 import { paymentController } from './payment.controller.js';
-import { webhookSchema } from './payment.validation.js';
 
 export const paymentRoutes = Router();
 
-paymentRoutes.post('/webhook', validate(webhookSchema), asyncHandler(paymentController.webhook));
+// Signature verification runs inside paymentController.webhook before payload schema validation.
+paymentRoutes.post('/webhook', asyncHandler(paymentController.webhook));

@@ -6,8 +6,46 @@ import { presentOrderEvent } from '../orders/order.presenter.js';
 import { etaService } from '../tracking/eta.service.js';
 import { senseService } from '../analytics/sense.service.js';
 
+export const TOOL_ALLOWLIST = Object.freeze([
+  'getOrderStatus',
+  'getRiderLocation',
+  'getOrderETA',
+  'getOrderTimeline',
+  'getDelayReason',
+]);
+
+export const TOOL_DECLARATIONS = [
+  {
+    name: 'getOrderStatus',
+    description: 'Retrieves the current status, total amount, and assigned rider ID for the customer order.',
+    parameters: { type: 'OBJECT', properties: {}, required: [] },
+  },
+  {
+    name: 'getRiderLocation',
+    description: 'Retrieves the latest verified GPS coordinates and speed of the rider assigned to the order.',
+    parameters: { type: 'OBJECT', properties: {}, required: [] },
+  },
+  {
+    name: 'getOrderETA',
+    description: 'Retrieves the current estimated time of arrival (in minutes), delivery phase, and distance.',
+    parameters: { type: 'OBJECT', properties: {}, required: [] },
+  },
+  {
+    name: 'getOrderTimeline',
+    description: 'Retrieves the chronological audit trail of status transitions and dispatch events for the order.',
+    parameters: { type: 'OBJECT', properties: {}, required: [] },
+  },
+  {
+    name: 'getDelayReason',
+    description: 'Retrieves Tomato Sense predictive delay analysis, including delay status, reason, and evidence.',
+    parameters: { type: 'OBJECT', properties: {}, required: [] },
+  },
+];
+
 /**
  * Verifies that `actor` is allowed to read `orderId` before executing any support tool.
+ * Bound to the authenticated request's (actor, orderId) so prompt injection cannot pivot
+ * to another customer's order.
  */
 async function loadAuthorizedOrder(actor, orderId) {
   const order = await orderRepository.findById(orderId);

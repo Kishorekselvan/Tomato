@@ -30,7 +30,8 @@ export function createApp() {
   app.use(helmet({ contentSecurityPolicy: false }));
 
   const corsOrigin = env.CORS_ORIGINS === '*' ? '*' : env.CORS_ORIGINS.split(',').map((s) => s.trim());
-  app.use(cors({ origin: corsOrigin, credentials: true }));
+  // Never combine wildcard origin ('*') with credentials: true.
+  app.use(cors({ origin: corsOrigin, credentials: corsOrigin !== '*' }));
 
   if (!isTest) {
     app.use(

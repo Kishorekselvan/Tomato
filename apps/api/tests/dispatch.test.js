@@ -20,6 +20,7 @@ async function createReadyOrder({ riderCount = 2, capacity = 2 } = {}) {
   const orderRes = await api()
     .post('/api/orders')
     .set('Authorization', `Bearer ${customers[0].token}`)
+    .set('Idempotency-Key', `dispatch-test-${Date.now()}-${Math.random()}`)
     .send({
       restaurant_id: restaurants[0].id,
       items: [{ name: 'Dosa', price: 200, quantity: 1 }],

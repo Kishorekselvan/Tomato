@@ -14,7 +14,9 @@ import { riderRepository } from './rider.repository.js';
  */
 export const availabilityService = {
   async findEligibleNear(pickupLocation, { excludeRiderIds = [], radiusKm = env.DISPATCH_RADIUS_KM, limit = env.DISPATCH_CANDIDATE_LIMIT } = {}) {
-    const geoHits = await searchNearbyRiders(pickupLocation, radiusKm, limit);
+    // Search a wider pool in Redis GEO so that full/offline nearby riders do not crowd out eligible riders within radiusKm.
+    const geoSearchCount = Math.max(limit * 4, 200);
+    const geoHits = await searchNearbyRiders(pickupLocation, radiusKm, geoSearchCount);
     if (!geoHits.length) return { eligible: [], evaluated: [] };
 
     const excludeSet = new Set(excludeRiderIds.map(String));

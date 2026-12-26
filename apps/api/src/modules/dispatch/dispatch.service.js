@@ -1,15 +1,13 @@
-import { OFFER_STATUS, ORDER_STATUS, RIDER_STATUS, ROLES, SYSTEM_ACTOR } from '#shared/constants/index.js';
+import { OFFER_STATUS, ORDER_STATUS, ROLES, SYSTEM_ACTOR } from '#shared/constants/index.js';
 import { OUTBOX_EVENTS } from '#shared/events/index.js';
 import { env } from '../../config/env.js';
 import { runInTransaction } from '../../config/database.js';
-import { logger } from '../../config/logger.js';
 import { Errors, TransactionAbort } from '../../shared/errors.js';
 import { recordOutbox, publishSoon } from '../../infrastructure/events/outbox.service.js';
-import { addRiderOrder } from '../../infrastructure/redis/geo.js';
 import { Order } from '../orders/order.model.js';
 import { orderRepository } from '../orders/order.repository.js';
-import { Rider } from '../riders/rider.model.js';
 import { availabilityService } from '../riders/availability.service.js';
+import { capacityLedger } from '../riders/capacity.ledger.js';
 import { Offer } from './offer.model.js';
 import { rankCandidates, buildExplanation } from './dispatch.strategy.js';
 
@@ -22,15 +20,46 @@ function computeRetryDelayMs(retries) {
  * Never called synchronously from HTTP order creation/status handlers.
  */
 export const dispatchService = {
+  /**
+   * Reconciles a stale `order.activeOfferId` before dispatching:
+   * - If the referenced offer is PENDING and expired, expires it (releasing capacity).
+   * - If the referenced offer is already terminal (EXPIRED/REJECTED/CANCELLED) or missing,
+   *   clears `order.activeOfferId` conditionally so the order is not stuck.
+   * Returns `true` if the order still has a valid non-expired PENDING offer.
+   */
+  async reconcileStaleActiveOffer(order) {
+    if (!order.activeOfferId) return false;
+    const active = await Offer.findById(order.activeOfferId).lean();
+    if (active && active.status === OFFER_STATUS.PENDING) {
+      if (active.expiresAt > new Date()) {
+        return true;
+      }
+      await this.expireOffer(active._id);
+      return false;
+    }
+
+    // Offer is missing or already terminal; conditionally clear stale reference on order.
+    await Order.updateOne(
+      { _id: order._id, activeOfferId: order.activeOfferId, assignedRiderId: null },
+      { $set: { activeOfferId: null } },
+    );
+    return false;
+  },
+
   async dispatchOrder(orderId, attempt = 1) {
-    const order = await orderRepository.findById(orderId);
+    let order = await orderRepository.findById(orderId);
     if (!order) return { status: 'ORDER_NOT_FOUND' };
     if (order.status !== ORDER_STATUS.READY) return { status: 'ORDER_NOT_READY', orderStatus: order.status };
     if (order.assignedRiderId) return { status: 'ALREADY_ASSIGNED', riderId: String(order.assignedRiderId) };
+
     if (order.activeOfferId) {
-      const active = await Offer.findById(order.activeOfferId).lean();
-      if (active && active.status === OFFER_STATUS.PENDING && active.expiresAt > new Date()) {
-        return { status: 'OFFER_ALREADY_ACTIVE', offerId: String(active._id) };
+      const stillActive = await this.reconcileStaleActiveOffer(order);
+      if (stillActive) {
+        return { status: 'OFFER_ALREADY_ACTIVE', offerId: String(order.activeOfferId) };
+      }
+      order = await orderRepository.findById(orderId);
+      if (!order || order.status !== ORDER_STATUS.READY || order.assignedRiderId || order.activeOfferId) {
+        return { status: 'ORDER_NOT_DISPATCHABLE' };
       }
     }
 
@@ -39,8 +68,6 @@ export const dispatchService = {
     });
 
     if (!eligible.length) {
-      // If we excluded all nearby riders in this cycle, reset triedRiderIds on next retry
-      // so riders who freed up or came online can be tried again.
       return this.scheduleRetry(order, attempt, (order.triedRiderIds || []).length > 0);
     }
 
@@ -62,10 +89,8 @@ export const dispatchService = {
       if (outcome.terminal) {
         return { status: outcome.reason };
       }
-      // Otherwise candidate lost a concurrent capacity race; try the next ranked rider.
     }
 
-    // All candidates lost capacity races concurrently -> schedule retry with backoff.
     return this.scheduleRetry(order, attempt, false);
   },
 
@@ -75,28 +100,16 @@ export const dispatchService = {
         const now = new Date();
         const expiresAt = new Date(now.getTime() + env.OFFER_TTL_SEC * 1000);
 
-        // 1. Re-verify order inside transaction
         const order = await Order.findById(orderId, null, { session }).lean();
         if (!order || order.status !== ORDER_STATUS.READY || order.assignedRiderId || order.activeOfferId) {
           throw new TransactionAbort('ORDER_NOT_DISPATCHABLE');
         }
 
-        // 2. Atomically reserve one slot on the rider if activeOrders + reservedSlots < capacity
-        const reservedRider = await Rider.findOneAndUpdate(
-          {
-            _id: riderId,
-            status: RIDER_STATUS.ACTIVE,
-            $expr: { $lt: [{ $add: ['$activeOrders', '$reservedSlots'] }, '$capacity'] },
-          },
-          { $inc: { reservedSlots: 1, 'stats.offered': 1 } },
-          { new: true, session },
-        ).lean();
-
+        const reservedRider = await capacityLedger.reserveRiderSlot(session, riderId);
         if (!reservedRider) {
           throw new TransactionAbort('RIDER_CAPACITY_RACE');
         }
 
-        // 3. Create the offer (partial unique index guarantees at most 1 PENDING offer per order)
         const [offer] = await Offer.create(
           [
             {
@@ -111,7 +124,6 @@ export const dispatchService = {
           { session },
         );
 
-        // 4. Atomically bind activeOfferId on the order
         const updatedOrder = await Order.findOneAndUpdate(
           {
             _id: order._id,
@@ -169,7 +181,6 @@ export const dispatchService = {
         }
         return { created: false, terminal: true, reason: err.reason };
       }
-      // Duplicate pending offer or write conflict -> treat as non-terminal / already dispatched
       if (err.code === 11000) {
         return { created: false, terminal: true, reason: 'OFFER_ALREADY_ACTIVE' };
       }
@@ -180,22 +191,28 @@ export const dispatchService = {
   async scheduleRetry(order, attempt, resetTried = false) {
     const retries = (order.dispatch?.retries || 0) + 1;
     if (retries > env.DISPATCH_MAX_RETRIES) {
-      await runInTransaction(async (session) => {
+      const outbox = await runInTransaction(async (session) => {
         const res = await Order.updateOne(
           { _id: order._id, status: ORDER_STATUS.READY, assignedRiderId: null, 'dispatch.escalated': false },
           { $set: { 'dispatch.escalated': true } },
           { session },
         );
         if (res.modifiedCount > 0) {
-          const ob = await recordOutbox(session, {
+          return recordOutbox(session, {
             type: OUTBOX_EVENTS.DISPATCH_ESCALATED,
             aggregateType: 'Order',
             aggregateId: order._id,
-            payload: { orderId: String(order._id), retries },
+            payload: {
+              orderId: String(order._id),
+              customerId: String(order.customerId),
+              restaurantId: String(order.restaurantId),
+              retries,
+            },
           });
-          publishSoon(ob);
         }
+        return null;
       });
+      if (outbox) publishSoon(outbox);
       return { status: 'ESCALATED', retries };
     }
 
@@ -238,12 +255,10 @@ export const dispatchService = {
       if (existingOffer.status !== OFFER_STATUS.PENDING) {
         throw Errors.conflict('OFFER_NOT_PENDING', `Offer is already ${existingOffer.status}.`);
       }
-      // Authoritative expiration check
       if (existingOffer.expiresAt <= now) {
         throw Errors.conflict('OFFER_EXPIRED', 'Offer has expired and can no longer be accepted.');
       }
 
-      // 1. Transition offer PENDING -> ACCEPTED (conditional on not expired and not converted/released)
       const acceptedOffer = await Offer.findOneAndUpdate(
         {
           _id: offerId,
@@ -267,23 +282,9 @@ export const dispatchService = {
         throw Errors.conflict('OFFER_EXPIRED', 'Offer is no longer valid for acceptance.');
       }
 
-      // 2. Convert reservedSlots -> activeOrders atomically, enforcing capacity
-      const updatedRider = await Rider.findOneAndUpdate(
-        {
-          _id: riderId,
-          status: RIDER_STATUS.ACTIVE,
-          reservedSlots: { $gte: 1 },
-          $expr: { $lte: [{ $add: ['$activeOrders', 1] }, '$capacity'] },
-        },
-        { $inc: { reservedSlots: -1, activeOrders: 1, 'stats.accepted': 1 } },
-        { new: true, session },
-      ).lean();
+      // Strict ledger conversion: throws CapacityInvariantViolation & aborts if not 1 modified
+      await capacityLedger.convertReservationToActive(session, riderId);
 
-      if (!updatedRider) {
-        throw Errors.conflict('RIDER_CAPACITY_EXCEEDED', 'Rider reservation missing or capacity exceeded.');
-      }
-
-      // 3. Assign rider to order (conditional on READY, unassigned, and matching activeOfferId)
       const updatedOrder = await Order.findOneAndUpdate(
         {
           _id: acceptedOffer.orderId,
@@ -293,7 +294,7 @@ export const dispatchService = {
         },
         {
           $set: {
-            assignedRiderId: updatedRider._id,
+            assignedRiderId: acceptedOffer.riderId,
             activeOfferId: null,
             assignedAt: now,
           },
@@ -334,7 +335,6 @@ export const dispatchService = {
       return { offer: acceptedOffer, order: updatedOrder, outbox: ob };
     });
 
-    await addRiderOrder(riderId, order._id).catch(() => {});
     publishSoon(outbox);
 
     return {
@@ -375,17 +375,13 @@ export const dispatchService = {
         throw Errors.conflict('OFFER_NOT_PENDING', `Offer is already ${existing.status}.`);
       }
 
-      await Rider.updateOne(
-        { _id: riderId, reservedSlots: { $gt: 0 } },
-        { $inc: { reservedSlots: -1, 'stats.rejected': 1 } },
-        { session },
-      );
+      await capacityLedger.releaseReservation(session, riderId, 'REJECTED');
 
-      await Order.updateOne(
+      const order = await Order.findOneAndUpdate(
         { _id: rejected.orderId, activeOfferId: rejected._id },
         { $set: { activeOfferId: null } },
-        { session },
-      );
+        { new: true, session },
+      ).lean();
 
       await orderRepository.appendEvent(
         {
@@ -398,20 +394,32 @@ export const dispatchService = {
         session,
       );
 
-      const ob1 = await recordOutbox(session, {
-        type: OUTBOX_EVENTS.OFFER_REJECTED,
-        aggregateType: 'Offer',
-        aggregateId: rejected._id,
-        payload: { offerId: String(rejected._id), orderId: String(rejected.orderId), riderId: String(riderId) },
-      });
-      const ob2 = await recordOutbox(session, {
-        type: OUTBOX_EVENTS.DISPATCH_REQUESTED,
-        aggregateType: 'Order',
-        aggregateId: rejected.orderId,
-        payload: { orderId: String(rejected.orderId), attempt: rejected.attempt + 1, delayMs: 0 },
-      });
+      const outbox = [
+        await recordOutbox(session, {
+          type: OUTBOX_EVENTS.OFFER_REJECTED,
+          aggregateType: 'Offer',
+          aggregateId: rejected._id,
+          payload: {
+            offerId: String(rejected._id),
+            orderId: String(rejected.orderId),
+            customerId: order ? String(order.customerId) : null,
+            riderId: String(riderId),
+          },
+        }),
+      ];
 
-      return { rejected, outbox: [ob1, ob2] };
+      if (!order || (order.status === ORDER_STATUS.READY && !order.assignedRiderId)) {
+        outbox.push(
+          await recordOutbox(session, {
+            type: OUTBOX_EVENTS.DISPATCH_REQUESTED,
+            aggregateType: 'Order',
+            aggregateId: rejected.orderId,
+            payload: { orderId: String(rejected.orderId), attempt: rejected.attempt + 1, delayMs: 0 },
+          }),
+        );
+      }
+
+      return { rejected, outbox };
     });
 
     publishSoon(result.outbox);
@@ -420,8 +428,8 @@ export const dispatchService = {
 
   /**
    * Idempotent offer expiry. Safe under concurrent runs / duplicate BullMQ jobs:
-   * `reservationReleasedAt: null` + `status: PENDING` guarantees capacity is released
-   * at most once.
+   * `reservationReleasedAt: null` + `reservationConvertedAt: null` + `status: PENDING`
+   * + `capacityLedger.releaseReservation` guarantees capacity is released at most once.
    */
   async expireOffer(offerId) {
     const result = await runInTransaction(async (session) => {
@@ -448,11 +456,7 @@ export const dispatchService = {
         return { expired: false };
       }
 
-      await Rider.updateOne(
-        { _id: expired.riderId, reservedSlots: { $gt: 0 } },
-        { $inc: { reservedSlots: -1, 'stats.expired': 1 } },
-        { session },
-      );
+      await capacityLedger.releaseReservation(session, expired.riderId, 'EXPIRED');
 
       const order = await Order.findOneAndUpdate(
         { _id: expired.orderId, activeOfferId: expired._id },

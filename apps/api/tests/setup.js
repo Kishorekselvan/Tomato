@@ -26,8 +26,12 @@ export async function setupTestEnv() {
 }
 
 export async function resetTestState() {
-  const collections = Object.values(mongoose.connection.collections);
-  await Promise.all(collections.map((c) => c.deleteMany({})));
+  // Use the native MongoDB collection interface for test-only cleanup so
+  // OrderEvent's Mongoose pre-deleteMany immutability guard stays intact in production.
+  const collections = await mongoose.connection.db.listCollections().toArray();
+  await Promise.all(
+    collections.map((c) => mongoose.connection.db.collection(c.name).deleteMany({})),
+  );
   await getRedis().flushdb();
 }
 

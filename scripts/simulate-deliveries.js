@@ -1,6 +1,34 @@
 import 'dotenv/config';
-import { signWebhookPayload } from '../apps/api/src/modules/payments/payment.service.js';
-import { randomPointNear, stepToward, haversineKm } from '../apps/api/src/shared/geo.js';
+import crypto from 'node:crypto';
+import { haversineKm, stepToward } from '../apps/api/src/shared/geo.js';
+
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'whsec_aiopen_r2_test';
+function signWebhookPayload(rawBody) {
+  const t = Math.floor(Date.now() / 1000);
+  const v1 = crypto.createHmac('sha256', WEBHOOK_SECRET).update(`${t}.${rawBody}`).digest('hex');
+  return `t=${t},v1=${v1}`;
+}
+
+/** Mulberry32 deterministic PRNG so simulations can be replayed with --seed. */
+function createRng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function randomNear(center, radiusKm, rand) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const r = radiusKm * Math.sqrt(rand());
+  const theta = rand() * 2 * Math.PI;
+  const dLat = (r / 111.32) * Math.cos(theta);
+  const dLng = (r / (111.32 * Math.cos(toRad(center.lat)))) * Math.sin(theta);
+  return { lat: +(center.lat + dLat).toFixed(6), lng: +(center.lng + dLng).toFixed(6) };
+}
 
 function parseArgs(argv) {
   const args = {
@@ -10,8 +38,10 @@ function parseArgs(argv) {
     restaurants: 10,
     capacity: 2,
     pingIntervalMs: 5000,
-    prepMs: 1200,
-    timeoutRate: 0.1,
+    prepMs: 1000,
+    timeoutRate: 0.08,
+    rejectRate: 0.05,
+    seed: 42,
     lat: 13.0827,
     lng: 80.2707,
   };
@@ -26,6 +56,8 @@ function parseArgs(argv) {
     if (k === '--ping-interval' && v) args.pingIntervalMs = Number(v);
     if (k === '--prep-ms' && v) args.prepMs = Number(v);
     if (k === '--timeout-rate' && v) args.timeoutRate = Number(v);
+    if (k === '--reject-rate' && v) args.rejectRate = Number(v);
+    if (k === '--seed' && v) args.seed = Number(v);
   }
   return args;
 }
@@ -52,22 +84,26 @@ async function httpJson(url, { method = 'GET', token, headers = {}, body } = {})
 
 async function run() {
   const cfg = parseArgs(process.argv.slice(2));
+  const rand = createRng(cfg.seed);
   const center = { lat: cfg.lat, lng: cfg.lng };
   const startedAt = Date.now();
 
   const stats = {
+    seed: cfg.seed,
     ordersCreated: 0,
     paymentsSucceeded: 0,
     ordersReady: 0,
     offersAccepted: 0,
+    offersRejected: 0,
     offersTimedOut: 0,
     ordersDelivered: 0,
+    maxConcurrentOrdersPerRiderObserved: 0,
     pingsSent: 0,
     errors: 0,
   };
 
   // eslint-disable-next-line no-console
-  console.log('Starting Tomato Live delivery simulator with config:', cfg);
+  console.log('Starting Tomato Live multi-order delivery simulator:', cfg);
 
   const actors = await httpJson(`${cfg.apiUrl}/api/eval/actors`, {
     method: 'POST',
@@ -80,10 +116,11 @@ async function run() {
     },
   });
 
+  // Track a Map<orderId, orderState> per rider so capacity > 1 works accurately.
   const riderState = actors.riders.map((r) => ({
     ...r,
-    pos: randomPointNear(center, 1.8),
-    activeOrder: null,
+    pos: randomNear(center, 1.8, rand),
+    activeOrders: new Map(),
   }));
   const riderById = new Map(riderState.map((r) => [r.id, r]));
 
@@ -98,11 +135,11 @@ async function run() {
         try {
           const customer = actors.customers[idx];
           const restaurant = actors.restaurants[idx % actors.restaurants.length];
-          const deliveryLoc = randomPointNear(center, 2.5);
+          const deliveryLoc = randomNear(center, 2.5, rand);
           const order = await httpJson(`${cfg.apiUrl}/api/orders`, {
             method: 'POST',
             token: customer.token,
-            headers: { 'Idempotency-Key': `sim-${startedAt}-${idx}` },
+            headers: { 'Idempotency-Key': `sim-${cfg.seed}-${startedAt}-${idx}` },
             body: {
               restaurant_id: restaurant.id,
               items: [{ name: 'Simulator Combo', price: 320, quantity: 1 }],
@@ -141,9 +178,8 @@ async function run() {
   // 2. Simulate restaurant preparation: ACCEPTED -> READY
   const allOrders = [...orderState.values()];
   for (let i = 0; i < allOrders.length; i += 20) {
-    const batch = allOrders.slice(i, i + 20);
     await Promise.all(
-      batch.map(async (o) => {
+      allOrders.slice(i, i + 20).map(async (o) => {
         try {
           await httpJson(`${cfg.apiUrl}/api/orders/${o.id}/status`, {
             method: 'POST',
@@ -161,9 +197,8 @@ async function run() {
   await new Promise((r) => setTimeout(r, cfg.prepMs));
 
   for (let i = 0; i < allOrders.length; i += 20) {
-    const batch = allOrders.slice(i, i + 20);
     await Promise.all(
-      batch.map(async (o) => {
+      allOrders.slice(i, i + 20).map(async (o) => {
         try {
           await httpJson(`${cfg.apiUrl}/api/orders/${o.id}/status`, {
             method: 'POST',
@@ -179,17 +214,18 @@ async function run() {
     );
   }
 
-  // 3. Periodic 5s rider GPS ping loop + offer polling + delivery progression
+  const pickNextTarget = (rider) => {
+    const first = rider.activeOrders.values().next().value;
+    if (!first) return randomNear(rider.pos, 0.2, rand);
+    return first.status === 'PICKED_UP' ? first.delivery : first.pickup;
+  };
+
+  // 3. Periodic 5s GPS ping loop
   const pingLoop = async () => {
     await Promise.all(
       riderState.map(async (r) => {
-        const target = r.activeOrder
-          ? r.activeOrder.status === 'PICKED_UP'
-            ? r.activeOrder.delivery
-            : r.activeOrder.pickup
-          : randomPointNear(r.pos, 0.2);
-
-        r.pos = stepToward(r.pos, target, 0.35);
+        const target = pickNextTarget(r);
+        r.pos = stepToward(r.pos, target, 0.4);
         try {
           await httpJson(`${cfg.apiUrl}/api/riders/${r.id}/location`, {
             method: 'POST',
@@ -210,25 +246,37 @@ async function run() {
     );
   };
 
-  // Initial ping
   await pingLoop();
   const pingTimer = setInterval(pingLoop, cfg.pingIntervalMs);
 
   const deadline = Date.now() + 180_000;
   try {
     while (stats.ordersDelivered < stats.ordersReady && Date.now() < deadline) {
-      // Poll offers for riders
+      // Poll offers for riders that have spare capacity
       await Promise.all(
         riderState.map(async (r) => {
+          if (r.activeOrders.size >= r.capacity) return;
           try {
             const { offers } = await httpJson(`${cfg.apiUrl}/api/riders/${r.id}/offers`, { token: r.token });
             for (const off of offers) {
+              if (r.activeOrders.size >= r.capacity) break;
               if (seenTimedOutOffers.has(off.offer_id)) continue;
-              if (Math.random() < cfg.timeoutRate) {
+
+              const roll = rand();
+              if (roll < cfg.rejectRate) {
+                await httpJson(`${cfg.apiUrl}/api/riders/${r.id}/offers/${off.offer_id}/reject`, {
+                  method: 'POST',
+                  token: r.token,
+                });
+                stats.offersRejected += 1;
+                continue;
+              }
+              if (roll < cfg.rejectRate + cfg.timeoutRate) {
                 seenTimedOutOffers.add(off.offer_id);
                 stats.offersTimedOut += 1;
-                continue; // let this offer time out naturally
+                continue;
               }
+
               await httpJson(`${cfg.apiUrl}/api/riders/${r.id}/offers/${off.offer_id}/accept`, {
                 method: 'POST',
                 token: r.token,
@@ -237,44 +285,45 @@ async function run() {
               const ord = orderState.get(off.order_id);
               if (ord) {
                 ord.riderId = r.id;
-                r.activeOrder = ord;
+                r.activeOrders.set(ord.id, ord);
+                if (r.activeOrders.size > stats.maxConcurrentOrdersPerRiderObserved) {
+                  stats.maxConcurrentOrdersPerRiderObserved = r.activeOrders.size;
+                }
               }
             }
           } catch {
-            // offer may have just expired or rider at capacity
+            // offer may have expired or rider at capacity
           }
         }),
       );
 
-      // Advance assigned orders: READY -> PICKED_UP -> DELIVERED
-      for (const ord of orderState.values()) {
-        if (!ord.riderId || ord.status === 'DELIVERED') continue;
-        const r = riderById.get(ord.riderId);
-        if (!r) continue;
-        try {
-          if (ord.status === 'READY' && haversineKm(r.pos, ord.pickup) < 0.6) {
-            await httpJson(`${cfg.apiUrl}/api/orders/${ord.id}/status`, {
-              method: 'POST',
-              token: r.token,
-              body: { status: 'PICKED_UP' },
-            });
-            ord.status = 'PICKED_UP';
-          } else if (ord.status === 'PICKED_UP' && haversineKm(r.pos, ord.delivery) < 0.6) {
-            await httpJson(`${cfg.apiUrl}/api/orders/${ord.id}/status`, {
-              method: 'POST',
-              token: r.token,
-              body: { status: 'DELIVERED' },
-            });
-            ord.status = 'DELIVERED';
-            r.activeOrder = null;
-            stats.ordersDelivered += 1;
-          } else {
-            // Move rider closer between ticks
-            const tgt = ord.status === 'PICKED_UP' ? ord.delivery : ord.pickup;
-            r.pos = stepToward(r.pos, tgt, 0.7);
+      // Advance each rider's active orders independently
+      for (const r of riderState) {
+        for (const ord of r.activeOrders.values()) {
+          try {
+            if (ord.status === 'READY' && haversineKm(r.pos, ord.pickup) < 0.7) {
+              await httpJson(`${cfg.apiUrl}/api/orders/${ord.id}/status`, {
+                method: 'POST',
+                token: r.token,
+                body: { status: 'PICKED_UP' },
+              });
+              ord.status = 'PICKED_UP';
+            } else if (ord.status === 'PICKED_UP' && haversineKm(r.pos, ord.delivery) < 0.7) {
+              await httpJson(`${cfg.apiUrl}/api/orders/${ord.id}/status`, {
+                method: 'POST',
+                token: r.token,
+                body: { status: 'DELIVERED' },
+              });
+              ord.status = 'DELIVERED';
+              r.activeOrders.delete(ord.id);
+              stats.ordersDelivered += 1;
+            }
+          } catch {
+            // retry next tick
           }
-        } catch {
-          // retry next tick
+        }
+        if (r.activeOrders.size > 0) {
+          r.pos = stepToward(r.pos, pickNextTarget(r), 0.7);
         }
       }
 

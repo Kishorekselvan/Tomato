@@ -80,10 +80,10 @@ npm run seed
 # Automated Jest + Supertest suite (includes 100x100 critical race test)
 npm test
 
-# Delivery simulator (200 orders, 100 riders, 5s GPS pings)
-npm run simulate -- --orders 200 --riders 100
+# Delivery simulator (200 orders, 100 riders, capacity 2, 5s GPS pings)
+npm run simulate -- --orders 200 --riders 100 --capacity 2
 
-# 300-order / 100-rider benchmark
+# 300-order / 100-rider / capacity-2 benchmark (120s target)
 npm run benchmark
 ```
 

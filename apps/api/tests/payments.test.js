@@ -15,6 +15,7 @@ async function createPendingOrder(total = 450) {
   const orderRes = await api()
     .post('/api/orders')
     .set('Authorization', `Bearer ${customers[0].token}`)
+    .set('Idempotency-Key', `pay-test-${Date.now()}-${Math.random()}`)
     .send({
       restaurant_id: restaurants[0].id,
       items: [{ name: 'Thali', price: total, quantity: 1 }],
@@ -57,10 +58,17 @@ describe('PAYMENTS WEBHOOK', () => {
     expect(dup.body.duplicate).toBe(true);
   });
 
-  test('rejects invalid signature and expired timestamp', async () => {
+  test('rejects missing, malformed, forged signature, expired and future timestamps', async () => {
     const { order } = await createPendingOrder(450);
     const raw = JSON.stringify({ id: 'event_bad', type: 'payment.succeeded', data: { order_id: order.id, amount: 450 } });
 
+    await api().post('/api/payments/webhook').set('Content-Type', 'application/json').send(raw).expect(401);
+    await api()
+      .post('/api/payments/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Signature', 'malformed-header')
+      .send(raw)
+      .expect(401);
     await api()
       .post('/api/payments/webhook')
       .set('Content-Type', 'application/json')
@@ -75,6 +83,59 @@ describe('PAYMENTS WEBHOOK', () => {
       .set('X-Signature', signWebhookPayload(raw, expiredTs))
       .send(raw)
       .expect(401);
+
+    const futureTs = Math.floor(Date.now() / 1000) + 3600;
+    await api()
+      .post('/api/payments/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Signature', signWebhookPayload(raw, futureTs))
+      .send(raw)
+      .expect(401);
+  });
+
+  test('rejects incorrect currency, unknown event type, and handles concurrent duplicate webhooks', async () => {
+    const { order, customerToken } = await createPendingOrder(450);
+
+    const badCurr = JSON.stringify({
+      id: 'evt_curr',
+      type: 'payment.succeeded',
+      data: { order_id: order.id, amount: 450, currency: 'USD' },
+    });
+    const currRes = await api()
+      .post('/api/payments/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Signature', signWebhookPayload(badCurr))
+      .send(badCurr)
+      .expect(422);
+    expect(currRes.body.error.code).toBe('CURRENCY_MISMATCH');
+
+    const badType = JSON.stringify({
+      id: 'evt_unknown',
+      type: 'payment.refunded',
+      data: { order_id: order.id, amount: 450 },
+    });
+    await api()
+      .post('/api/payments/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Signature', signWebhookPayload(badType))
+      .send(badType)
+      .expect(400);
+
+    // Concurrent duplicate webhooks with same event ID
+    const okRaw = JSON.stringify({
+      id: 'evt_concurrent_1',
+      type: 'payment.succeeded',
+      data: { order_id: order.id, amount: 450 },
+    });
+    const sig = signWebhookPayload(okRaw);
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        api().post('/api/payments/webhook').set('Content-Type', 'application/json').set('X-Signature', sig).send(okRaw),
+      ),
+    );
+    expect(responses.every((r) => r.status === 200)).toBe(true);
+    const fetched = await api().get(`/api/orders/${order.id}`).set('Authorization', `Bearer ${customerToken}`).expect(200);
+    expect(fetched.body.status).toBe('PLACED');
   });
 
   test('rejects incorrect amount (422) and duplicate payment with different event ID (409)', async () => {

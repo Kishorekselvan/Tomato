@@ -67,7 +67,7 @@ export async function buildOrderSnapshot(order) {
 export async function initRealtime(httpServer) {
   const corsOrigin = env.CORS_ORIGINS === '*' ? '*' : env.CORS_ORIGINS.split(',').map((s) => s.trim());
   const io = new Server(httpServer, {
-    cors: { origin: corsOrigin, credentials: true },
+    cors: { origin: corsOrigin, credentials: corsOrigin !== '*' },
     transports: ['websocket', 'polling'],
   });
 

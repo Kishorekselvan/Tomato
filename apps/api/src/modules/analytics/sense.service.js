@@ -8,37 +8,71 @@ import {
 import { SOCKET_EVENTS, ROOMS } from '#shared/events/index.js';
 import { env } from '../../config/env.js';
 import { haversineKm } from '../../shared/geo.js';
-import { getLastSeen, getRiderLocation, getRiderLocations, getRiderTrail, isOnline, listOnlineRiderIds } from '../../infrastructure/redis/geo.js';
+import {
+  getLastSeen,
+  getRiderLocation,
+  getRiderLocations,
+  getRiderTrail,
+  isOnline,
+  listOnlineRiderIds,
+} from '../../infrastructure/redis/geo.js';
 import { publishRealtime } from '../../infrastructure/realtime/publisher.js';
 import { Order } from '../orders/order.model.js';
 import { Rider } from '../riders/rider.model.js';
 import { Offer } from '../dispatch/offer.model.js';
 import { DelayAlert } from './delayAlert.model.js';
 
+let scanInProgress = false;
+
+/**
+ * Computes a deterministic, evidence-backed heuristic score (0..1) from the number
+ * and strength of corroborating telemetry signals. This is a rule-based heuristic,
+ * not a calibrated ML probability.
+ */
+function scoreFromSignals(signals) {
+  if (!signals.length) return 0.2;
+  const totalWeight = signals.reduce((s, sig) => s + sig.weight, 0);
+  return +Math.min(0.98, Math.max(0.35, 0.4 + totalWeight)).toFixed(2);
+}
+
 /**
  * TOMATO SENSE: Predictive Delivery Intelligence
- * Evaluates active orders using deterministic rules and real telemetry (ETA, SLA,
- * prep duration, rider presence, and GPS trail movement).
+ * Evaluates active orders using deterministic rules and real telemetry (ETA, ETA drift,
+ * SLA, prep duration, dispatch wait time, rider presence, and GPS trail movement).
  */
 export const senseService = {
   async evaluateOrder(order) {
     const now = Date.now();
     const promisedMs = order.promisedDeliveryAt ? new Date(order.promisedDeliveryAt).getTime() : null;
     const etaMin = order.eta?.minutes ?? null;
+    const etaDriftMin = order.eta?.driftMinutes ?? 0;
     const predictedArrivalMs = etaMin !== null ? now + etaMin * 60_000 : null;
     const slaOverrunMin =
       promisedMs && predictedArrivalMs ? Math.round((predictedArrivalMs - promisedMs) / 60_000) : 0;
 
     let reason = DELAY_REASONS.UNKNOWN;
     let predictedDelayMinutes = Math.max(0, slaOverrunMin);
-    let confidence = 0.5;
     let recommendedAction = RECOMMENDED_ACTIONS.NONE;
+    const signals = [];
+    const explanations = [];
+
     const evidence = {
       orderStatus: order.status,
       etaMinutes: etaMin,
+      etaDriftMinutes: etaDriftMin,
       promisedDeliveryAt: order.promisedDeliveryAt ?? null,
       slaOverrunMin,
+      dispatchAttempts: order.dispatch?.attempts ?? 0,
     };
+
+    if (slaOverrunMin >= env.DELAY_THRESHOLD_MIN) {
+      signals.push({ name: 'SLA_OVERRUN', weight: 0.25, value: slaOverrunMin });
+      explanations.push(`ETA exceeds promised delivery by ${slaOverrunMin} min`);
+    }
+    if (etaDriftMin >= 3) {
+      signals.push({ name: 'ETA_DRIFT', weight: 0.15, value: etaDriftMin });
+      explanations.push(`ETA increased by +${etaDriftMin} min`);
+    }
 
     // 1. Restaurant preparation delay
     if (order.status === ORDER_STATUS.ACCEPTED && order.acceptedAt) {
@@ -47,14 +81,30 @@ export const senseService = {
       evidence.prepElapsedMin = +prepElapsedMin.toFixed(1);
       evidence.expectedPrepMin = expectedPrepMin;
       if (prepElapsedMin > expectedPrepMin + env.DELAY_THRESHOLD_MIN) {
+        const overrun = Math.round(prepElapsedMin - expectedPrepMin);
         reason = DELAY_REASONS.RESTAURANT_PREPARATION_DELAY;
-        predictedDelayMinutes = Math.max(predictedDelayMinutes, Math.round(prepElapsedMin - expectedPrepMin));
-        confidence = 0.88;
+        predictedDelayMinutes = Math.max(predictedDelayMinutes, overrun);
         recommendedAction = RECOMMENDED_ACTIONS.NOTIFY_RESTAURANT;
+        signals.push({ name: 'PREP_OVERRUN', weight: Math.min(0.45, 0.2 + overrun / 40), value: overrun });
+        explanations.push(
+          `Restaurant preparation elapsed ${evidence.prepElapsedMin} min vs expected ${expectedPrepMin} min`,
+        );
       }
     }
 
-    // 2. Rider telemetry checks (when rider is assigned)
+    // 2. Dispatch wait delay (READY without assigned rider)
+    if (order.status === ORDER_STATUS.READY && !order.assignedRiderId && order.readyAt) {
+      const waitMin = (now - new Date(order.readyAt).getTime()) / 60_000;
+      evidence.dispatchWaitMin = +waitMin.toFixed(1);
+      if (waitMin >= env.DELAY_THRESHOLD_MIN) {
+        predictedDelayMinutes = Math.max(predictedDelayMinutes, Math.round(waitMin));
+        recommendedAction = RECOMMENDED_ACTIONS.ALERT_OPERATIONS;
+        signals.push({ name: 'DISPATCH_WAIT', weight: 0.3, value: evidence.dispatchWaitMin });
+        explanations.push(`Order has waited ${evidence.dispatchWaitMin} min for rider assignment`);
+      }
+    }
+
+    // 3. Rider telemetry checks (when rider is assigned)
     if (order.assignedRiderId && [ORDER_STATUS.READY, ORDER_STATUS.PICKED_UP].includes(order.status)) {
       const riderId = String(order.assignedRiderId);
       const [lastSeenMap, trail, loc] = await Promise.all([
@@ -70,8 +120,9 @@ export const senseService = {
       if (!online) {
         reason = DELAY_REASONS.RIDER_DISCONNECTED;
         predictedDelayMinutes = Math.max(predictedDelayMinutes, 10);
-        confidence = 0.93;
         recommendedAction = RECOMMENDED_ACTIONS.ALERT_OPERATIONS;
+        signals.push({ name: 'RIDER_OFFLINE', weight: 0.45, value: evidence.riderLastSeenSecAgo });
+        explanations.push(`Assigned rider has not pinged for ${evidence.riderLastSeenSecAgo ?? '60+'}s`);
       } else if (trail.length >= 2) {
         const cutoff = now - env.STATIONARY_THRESHOLD_MIN * 60_000;
         const recentPings = trail.filter((p) => p.ts >= cutoff);
@@ -85,40 +136,57 @@ export const senseService = {
           if (maxDriftM <= env.STATIONARY_RADIUS_M && spanMin >= env.STATIONARY_THRESHOLD_MIN * 0.8) {
             reason = DELAY_REASONS.RIDER_STATIONARY;
             predictedDelayMinutes = Math.max(predictedDelayMinutes, Math.round(spanMin) + 5);
-            confidence = 0.91;
             recommendedAction = RECOMMENDED_ACTIONS.ALERT_OPERATIONS;
+            signals.push({ name: 'RIDER_STATIONARY', weight: 0.4, value: evidence.stationarySpanMin });
+            explanations.push(
+              `Rider moved <= ${evidence.maxDriftMeters}m over ${evidence.stationarySpanMin} min`,
+            );
           }
         }
       }
 
-      // Traffic delay: rider moving slowly or ETA significantly worse than baseline
-      if (reason === DELAY_REASONS.UNKNOWN && loc && typeof loc.speed === 'number' && loc.speed > 0 && loc.speed < 8 && slaOverrunMin >= env.DELAY_THRESHOLD_MIN) {
+      if (
+        reason === DELAY_REASONS.UNKNOWN &&
+        loc &&
+        typeof loc.speed === 'number' &&
+        loc.speed > 0 &&
+        loc.speed < 8 &&
+        (slaOverrunMin >= env.DELAY_THRESHOLD_MIN || etaDriftMin >= 3)
+      ) {
         reason = DELAY_REASONS.TRAFFIC_DELAY;
-        confidence = 0.82;
         recommendedAction = RECOMMENDED_ACTIONS.NOTIFY_CUSTOMER;
+        signals.push({ name: 'LOW_SPEED', weight: 0.3, value: loc.speed });
+        explanations.push(`Rider speed is low (${loc.speed} km/h) with SLA/ETA pressure`);
       }
     }
 
-    // 3. Long distance check
+    // 4. Long distance check
     if (reason === DELAY_REASONS.UNKNOWN && order.pickupLocation && order.deliveryLocation) {
       const straightKm = haversineKm(order.pickupLocation, order.deliveryLocation);
       evidence.straightDistanceKm = +straightKm.toFixed(2);
       if (straightKm >= env.LONG_DISTANCE_KM && slaOverrunMin >= env.DELAY_THRESHOLD_MIN) {
         reason = DELAY_REASONS.LONG_DISTANCE;
-        confidence = 0.78;
         recommendedAction = RECOMMENDED_ACTIONS.NOTIFY_CUSTOMER;
+        signals.push({ name: 'LONG_DISTANCE', weight: 0.25, value: evidence.straightDistanceKm });
+        explanations.push(`Long straight-line delivery distance (${evidence.straightDistanceKm} km)`);
       }
     }
 
     const delayDetected = predictedDelayMinutes >= env.DELAY_THRESHOLD_MIN || reason !== DELAY_REASONS.UNKNOWN;
+    const confidence = delayDetected ? scoreFromSignals(signals) : 0.9;
+    evidence.signals = signals;
+    evidence.explanation = explanations.length
+      ? explanations.join('; ')
+      : 'Order progress and telemetry are within expected SLA bounds.';
 
     const payload = {
       order_id: String(order._id),
       delay_detected: delayDetected,
       predicted_delay_minutes: delayDetected ? Math.max(env.DELAY_THRESHOLD_MIN, predictedDelayMinutes) : 0,
       reason: delayDetected ? reason : DELAY_REASONS.UNKNOWN,
-      confidence: delayDetected ? confidence : 0.95,
+      confidence,
       recommended_action: delayDetected ? recommendedAction : RECOMMENDED_ACTIONS.NONE,
+      explanation: evidence.explanation,
       evidence,
     };
 
@@ -146,13 +214,31 @@ export const senseService = {
     return payload;
   },
 
-  async scanActiveOrders() {
-    const active = await Order.find({ status: { $in: ACTIVE_ORDER_STATUSES } }).limit(500).lean();
+  /**
+   * Cursor-paginated scan across ALL active orders, guarded against overlapping runs.
+   */
+  async scanActiveOrders({ batchSize = 100 } = {}) {
+    if (scanInProgress) return { skipped: true, reason: 'SCAN_ALREADY_RUNNING', results: [] };
+    scanInProgress = true;
     const results = [];
-    for (const order of active) {
-      results.push(await this.evaluateOrder(order));
+    try {
+      let lastId = null;
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const filter = { status: { $in: ACTIVE_ORDER_STATUSES } };
+        if (lastId) filter._id = { $gt: lastId };
+        const batch = await Order.find(filter).sort({ _id: 1 }).limit(batchSize).lean();
+        if (!batch.length) break;
+        for (const order of batch) {
+          results.push(await this.evaluateOrder(order));
+        }
+        lastId = batch[batch.length - 1]._id;
+        if (batch.length < batchSize) break;
+      }
+      return results;
+    } finally {
+      scanInProgress = false;
     }
-    return results;
   },
 
   async getOrderDelay(orderId) {
@@ -165,6 +251,7 @@ export const senseService = {
         reason: existing.reason,
         confidence: existing.confidence,
         recommended_action: existing.recommendedAction,
+        explanation: existing.evidence?.explanation ?? null,
         evidence: existing.evidence,
         evaluated_at: existing.evaluatedAt,
       };
@@ -174,8 +261,10 @@ export const senseService = {
     return this.evaluateOrder(order);
   },
 
-  async getDashboardOverview() {
+  async getDashboardOverview({ ordersLimit = 100, ridersLimit = 200 } = {}) {
     const [
+      activeOrdersCount,
+      awaitingAssignmentCount,
       activeOrders,
       riders,
       onlineRiderIds,
@@ -185,8 +274,10 @@ export const senseService = {
       deliveredStats,
       offerStats,
     ] = await Promise.all([
-      Order.find({ status: { $in: ACTIVE_ORDER_STATUSES } }).sort({ createdAt: -1 }).limit(100).lean(),
-      Rider.find({}).lean(),
+      Order.countDocuments({ status: { $in: ACTIVE_ORDER_STATUSES } }),
+      Order.countDocuments({ status: ORDER_STATUS.READY, assignedRiderId: null }),
+      Order.find({ status: { $in: ACTIVE_ORDER_STATUSES } }).sort({ createdAt: -1 }).limit(ordersLimit).lean(),
+      Rider.find({}).limit(ridersLimit).lean(),
       listOnlineRiderIds(),
       Offer.find({ status: OFFER_STATUS.PENDING, expiresAt: { $gt: new Date() } }).sort({ createdAt: -1 }).limit(50).lean(),
       DelayAlert.find({ delayDetected: true }).sort({ evaluatedAt: -1 }).limit(50).lean(),
@@ -205,7 +296,7 @@ export const senseService = {
     ]);
 
     const onlineSet = new Set(onlineRiderIds);
-    const riderLocations = await getRiderLocations(onlineRiderIds.slice(0, 200));
+    const riderLocations = await getRiderLocations(onlineRiderIds.slice(0, ridersLimit));
 
     let totalCapacity = 0;
     let availableCapacity = 0;
@@ -237,8 +328,8 @@ export const senseService = {
 
     return {
       metrics: {
-        active_orders: activeOrders.length,
-        awaiting_assignment: activeOrders.filter((o) => o.status === ORDER_STATUS.READY && !o.assignedRiderId).length,
+        active_orders: activeOrdersCount,
+        awaiting_assignment: awaitingAssignmentCount,
         online_riders: onlineRiderIds.length,
         total_riders: riders.length,
         total_capacity: totalCapacity,
@@ -272,6 +363,7 @@ export const senseService = {
         reason: d.reason,
         confidence: d.confidence,
         recommended_action: d.recommendedAction,
+        explanation: d.evidence?.explanation ?? null,
         evaluated_at: d.evaluatedAt,
       })),
       dispatch_decisions: recentOffers.map((o) => ({

@@ -6,8 +6,8 @@ import { getRedis } from './client.js';
  * Redis-backed rider location index & presence.
  *
  *  - GEO set  (tomato:riders:geo)        latest rider coordinates, queried with GEOSEARCH
- *  - ZSET     (tomato:riders:presence)   member = riderId, score = last accepted ping (ms)
- *  - HASH     (tomato:rider:<id>:loc)    latest ping payload (lat,lng,heading,speed,ts)
+ *  - ZSET     (tomato:riders:presence)   member = riderId, score = server receipt time (ms)
+ *  - HASH     (tomato:rider:<id>:loc)    latest ping payload (lat,lng,heading,speed,ts,receivedAt)
  *  - LIST     (tomato:rider:<id>:trail)  last N pings used by Tomato Sense movement analysis
  *
  * Redis is NOT used for assignment correctness; MongoDB transactions guard that.
@@ -15,25 +15,84 @@ import { getRedis } from './client.js';
 
 const TRAIL_LENGTH = 60;
 
+/**
+ * Atomic Lua script for rider location ingestion.
+ * KEYS[1] = GEO set (tomato:riders:geo)
+ * KEYS[2] = Presence ZSET (tomato:riders:presence)
+ * KEYS[3] = Rider location hash (tomato:rider:<id>:loc)
+ * KEYS[4] = Rider trail list (tomato:rider:<id>:trail)
+ *
+ * ARGV[1] = riderId
+ * ARGV[2] = lng (longitude first for Redis GEOADD!)
+ * ARGV[3] = lat
+ * ARGV[4] = heading ('' if absent)
+ * ARGV[5] = speed ('' if absent)
+ * ARGV[6] = incoming gpsTs (epoch ms)
+ * ARGV[7] = serverReceiptMs (epoch ms)
+ * ARGV[8] = trailJson
+ * ARGV[9] = trailMaxIdx (TRAIL_LENGTH - 1)
+ */
+const UPSERT_LOCATION_LUA = `
+local prevTsStr = redis.call('HGET', KEYS[3], 'ts')
+local incomingTs = tonumber(ARGV[6])
+if prevTsStr then
+  local prevTs = tonumber(prevTsStr)
+  if prevTs and incomingTs < prevTs then
+    return {0, prevTsStr}
+  end
+end
+
+redis.call('GEOADD', KEYS[1], ARGV[2], ARGV[3], ARGV[1])
+redis.call('ZADD', KEYS[2], ARGV[7], ARGV[1])
+redis.call('HSET', KEYS[3],
+  'lat', ARGV[3],
+  'lng', ARGV[2],
+  'heading', ARGV[4],
+  'speed', ARGV[5],
+  'ts', ARGV[6],
+  'receivedAt', ARGV[7]
+)
+redis.call('EXPIRE', KEYS[3], 86400)
+redis.call('LPUSH', KEYS[4], ARGV[8])
+redis.call('LTRIM', KEYS[4], 0, tonumber(ARGV[9]))
+redis.call('EXPIRE', KEYS[4], 86400)
+return {1, ARGV[6]}
+`;
+
 export async function upsertRiderLocation(riderId, ping, redis = getRedis()) {
   const id = String(riderId);
-  const ts = ping.ts;
-  const multi = redis.multi();
-  multi.geoadd(REDIS_KEYS.RIDER_GEO, ping.lng, ping.lat, id);
-  multi.zadd(REDIS_KEYS.RIDER_PRESENCE, Date.now(), id);
-  multi.hset(REDIS_KEYS.riderLocation(id), {
+  const ts = Number(ping.ts);
+  const serverReceiptMs = Date.now();
+  const trailJson = JSON.stringify({
     lat: ping.lat,
     lng: ping.lng,
-    heading: ping.heading ?? '',
-    speed: ping.speed ?? '',
     ts,
-    receivedAt: Date.now(),
+    speed: ping.speed ?? null,
   });
-  multi.expire(REDIS_KEYS.riderLocation(id), 24 * 3600);
-  multi.lpush(REDIS_KEYS.riderTrail(id), JSON.stringify({ lat: ping.lat, lng: ping.lng, ts, speed: ping.speed ?? null }));
-  multi.ltrim(REDIS_KEYS.riderTrail(id), 0, TRAIL_LENGTH - 1);
-  multi.expire(REDIS_KEYS.riderTrail(id), 24 * 3600);
-  await multi.exec();
+
+  const [accepted, recordedTs] = await redis.eval(
+    UPSERT_LOCATION_LUA,
+    4,
+    REDIS_KEYS.RIDER_GEO,
+    REDIS_KEYS.RIDER_PRESENCE,
+    REDIS_KEYS.riderLocation(id),
+    REDIS_KEYS.riderTrail(id),
+    id,
+    String(ping.lng),
+    String(ping.lat),
+    ping.heading !== undefined && ping.heading !== null ? String(ping.heading) : '',
+    ping.speed !== undefined && ping.speed !== null ? String(ping.speed) : '',
+    String(ts),
+    String(serverReceiptMs),
+    trailJson,
+    String(TRAIL_LENGTH - 1),
+  );
+
+  return {
+    accepted: Number(accepted) === 1,
+    ts: Number(recordedTs),
+    receivedAt: serverReceiptMs,
+  };
 }
 
 function parseLocation(h) {
@@ -128,7 +187,8 @@ export async function pruneStaleRiders(olderThanSec, redis = getRedis()) {
 }
 
 export async function addRiderOrder(riderId, orderId, redis = getRedis()) {
-  await redis.sadd(REDIS_KEYS.riderOrders(String(riderId)), String(orderId));
+  const key = REDIS_KEYS.riderOrders(String(riderId));
+  await redis.multi().sadd(key, String(orderId)).expire(key, 24 * 3600).exec();
 }
 
 export async function removeRiderOrder(riderId, orderId, redis = getRedis()) {
@@ -137,4 +197,33 @@ export async function removeRiderOrder(riderId, orderId, redis = getRedis()) {
 
 export async function getRiderOrders(riderId, redis = getRedis()) {
   return redis.smembers(REDIS_KEYS.riderOrders(String(riderId)));
+}
+
+/**
+ * Rebuilds Redis rider-order associations from authoritative MongoDB state.
+ * Safe to run periodically or after a Redis restart.
+ */
+export async function reconcileRiderOrderIndex(activeOrdersByRider, redis = getRedis()) {
+  // activeOrdersByRider: Map<riderId, string[]>
+  const existingKeys = await redis.keys('tomato:rider:*:orders');
+  const activeRiderSet = new Set(activeOrdersByRider.keys());
+  const pipe = redis.pipeline();
+
+  for (const key of existingKeys) {
+    const m = key.match(/^tomato:rider:([^:]+):orders$/);
+    if (m && !activeRiderSet.has(m[1])) {
+      pipe.del(key);
+    }
+  }
+
+  for (const [riderId, orderIds] of activeOrdersByRider.entries()) {
+    const key = REDIS_KEYS.riderOrders(riderId);
+    pipe.del(key);
+    if (orderIds.length) {
+      pipe.sadd(key, ...orderIds);
+      pipe.expire(key, 24 * 3600);
+    }
+  }
+  await pipe.exec();
+  return activeOrdersByRider.size;
 }

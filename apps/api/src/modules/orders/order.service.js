@@ -54,12 +54,15 @@ function resolveItemsAndTotal(restaurant, requestedItems) {
 
 export const orderService = {
   async create(customerActor, body, idempotencyKey) {
+    if (!idempotencyKey) {
+      throw Errors.badRequest('IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key header is required.');
+    }
     const normalizedPayload = {
       restaurant_id: body.restaurant_id,
       items: body.items,
       delivery_location: body.delivery_location,
     };
-    const reqHash = idempotencyKey ? fingerprint(normalizedPayload) : undefined;
+    const reqHash = fingerprint(normalizedPayload);
 
     if (idempotencyKey) {
       const existing = await orderRepository.findByIdempotencyKey(customerActor.id, idempotencyKey);

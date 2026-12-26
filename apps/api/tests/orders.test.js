@@ -26,6 +26,23 @@ describe('ORDERS & STATE MACHINE', () => {
       delivery_location: { lat: 13.09, lng: 80.28 },
     };
 
+    // Missing Idempotency-Key -> 400
+    const missingKey = await api()
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${customer.token}`)
+      .send(payload)
+      .expect(400);
+    expect(missingKey.body.error.code).toBe('IDEMPOTENCY_KEY_REQUIRED');
+
+    // Invalid Idempotency-Key format -> 400
+    const badKey = await api()
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${customer.token}`)
+      .set('Idempotency-Key', 'bad key with spaces!')
+      .send(payload)
+      .expect(400);
+    expect(badKey.body.error.code).toBe('INVALID_IDEMPOTENCY_KEY');
+
     const first = await api()
       .post('/api/orders')
       .set('Authorization', `Bearer ${customer.token}`)
@@ -62,6 +79,7 @@ describe('ORDERS & STATE MACHINE', () => {
     const created = await api()
       .post('/api/orders')
       .set('Authorization', `Bearer ${customer.token}`)
+      .set('Idempotency-Key', 'idem-transitions-1')
       .send({
         restaurant_id: restaurant.id,
         items: [{ name: 'Meal', price: 450, quantity: 1 }],

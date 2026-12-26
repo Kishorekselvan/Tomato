@@ -41,6 +41,7 @@ describe('LIVE TRACKING (SOCKET.IO)', () => {
     const orderRes = await api()
       .post('/api/orders')
       .set('Authorization', `Bearer ${cust1.token}`)
+      .set('Idempotency-Key', 'tracking-test-1')
       .send({
         restaurant_id: restaurant.id,
         items: [{ name: 'Idli', price: 100, quantity: 1 }],

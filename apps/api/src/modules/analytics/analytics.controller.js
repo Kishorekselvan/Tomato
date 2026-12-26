@@ -9,7 +9,8 @@ export const analyticsController = {
     res.json(result);
   },
   scanDelays: async (_req, res) => {
-    const results = await senseService.scanActiveOrders();
+    const out = await senseService.scanActiveOrders();
+    const results = Array.isArray(out) ? out : out.results || [];
     res.json({ scanned: results.length, delayed: results.filter((r) => r.delay_detected).length, results });
   },
 };

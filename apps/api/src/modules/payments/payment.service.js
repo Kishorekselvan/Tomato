@@ -50,8 +50,10 @@ export function signWebhookPayload(rawBody, timestampSec = Math.floor(Date.now()
 }
 
 export const paymentService = {
-  async handleWebhook({ signatureHeader, rawBody, event }) {
-    verifyWebhookSignature({ header: signatureHeader, rawBody });
+  async handleWebhook({ signatureHeader, rawBody, event, signatureVerified = false }) {
+    if (!signatureVerified) {
+      verifyWebhookSignature({ header: signatureHeader, rawBody });
+    }
 
     const { id: eventId, type, data } = event;
     const orderId = data.order_id;

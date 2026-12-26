@@ -56,17 +56,20 @@ export const riderService = {
     }
 
     const prevLoc = await getRiderLocation(riderId);
-    if (prevLoc && pingTs < prevLoc.ts) {
-      throw Errors.badRequest('OUT_OF_ORDER_PING', 'Location ping is older than the latest recorded ping.');
-    }
-
-    await upsertRiderLocation(riderId, {
+    const { accepted, ts: latestTs } = await upsertRiderLocation(riderId, {
       lat: ping.lat,
       lng: ping.lng,
       heading: ping.heading,
       speed: ping.speed,
       ts: pingTs,
     });
+
+    if (!accepted) {
+      throw Errors.badRequest(
+        'OUT_OF_ORDER_PING',
+        `Location ping (${new Date(pingTs).toISOString()}) is older than latest recorded ping (${new Date(latestTs).toISOString()}).`,
+      );
+    }
 
     // Periodically persist a snapshot in MongoDB (do NOT write every 5s ping to MongoDB).
     const lastSnapAt = rider.lastKnownLocation?.at ? new Date(rider.lastKnownLocation.at).getTime() : 0;
@@ -77,8 +80,9 @@ export const riderService = {
     }
 
     // Fan out realtime location & ETA updates for active orders assigned to this rider.
+    // MongoDB remains authoritative if Redis set is empty after a restart.
     const movedMeters = prevLoc ? haversineKm(prevLoc, ping) * 1000 : Infinity;
-    let activeOrderIds = await getRiderOrders(riderId);
+    let activeOrderIds = await getRiderOrders(riderId).catch(() => []);
     if (!activeOrderIds.length && rider.activeOrders > 0) {
       const dbOrders = await Order.find(
         { assignedRiderId: riderId, status: { $in: ['READY', 'PICKED_UP'] } },
@@ -102,7 +106,7 @@ export const riderService = {
       if (movedMeters >= env.ETA_MIN_MOVE_METERS) {
         await Promise.all(
           activeOrderIds.map((oid) =>
-            etaService.recalculateForOrder(oid, { lat: ping.lat, lng: ping.lng, speed: ping.speed }).catch(() => null),
+            etaService.recalculateForOrder(oid, { lat: ping.lat, lng: ping.lng, speed: ping.speed, ts: pingTs }).catch(() => null),
           ),
         );
       }

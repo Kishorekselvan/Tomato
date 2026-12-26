@@ -7,17 +7,27 @@ import { getRiderLocation } from '../../infrastructure/redis/geo.js';
 import { publishRealtime } from '../../infrastructure/realtime/publisher.js';
 import { Order } from '../orders/order.model.js';
 
+const PHASE_RANK = Object.freeze({
+  PREPARING: 1,
+  TO_RESTAURANT: 2,
+  TO_CUSTOMER: 3,
+});
+
 /**
  * Routing-provider interface with Haversine + detour factor fallback.
  * External road-routing adapters (e.g. OSRM/Google Maps) can implement
- * `estimateRoute(from, to) -> { routeKm, method }`.
+ * `estimateRoute(from, to) -> { routeKm, straightKm, method }`.
  */
 export const haversineRoutingProvider = {
   name: 'haversine-detour',
   async estimateRoute(from, to) {
     const straightKm = haversineKm(from, to);
     // Explicitly apply road-detour factor rather than treating straight-line as road distance.
-    return { routeKm: +(straightKm * env.ROUTE_DETOUR_FACTOR).toFixed(3), straightKm: +straightKm.toFixed(3), method: 'haversine-detour' };
+    return {
+      routeKm: +(straightKm * env.ROUTE_DETOUR_FACTOR).toFixed(3),
+      straightKm: +straightKm.toFixed(3),
+      method: 'haversine-detour',
+    };
   },
 };
 
@@ -25,13 +35,12 @@ export const etaService = {
   routingProvider: haversineRoutingProvider,
 
   /**
-   * Computes raw ETA in minutes given origin, destination, optional rider speed (km/h),
+   * Computes raw & smoothed ETA in minutes given origin, destination, optional rider speed (km/h),
    * and optional previous ETA for exponential smoothing.
    */
   async computeEta({ from, to, speedKmph = null, handoffBufferMin = env.HANDOFF_BUFFER_MIN, prevEtaMin = null }) {
-    const { routeKm, method } = await this.routingProvider.estimateRoute(from, to);
+    const { routeKm, straightKm, method } = await this.routingProvider.estimateRoute(from, to);
 
-    // Blend reported rider speed with configured urban speed when moving (> 3 km/h)
     const baseSpeed =
       typeof speedKmph === 'number' && speedKmph > 3
         ? 0.6 * Math.min(speedKmph, 60) + 0.4 * env.AVG_URBAN_SPEED_KMPH
@@ -41,7 +50,6 @@ export const etaService = {
     const travelMin = (routeKm / effectiveSpeed) * 60;
     const rawMinutes = Math.max(1, travelMin + handoffBufferMin);
 
-    // Exponential smoothing prevents unrealistic oscillations from noisy GPS pings.
     const smoothed =
       typeof prevEtaMin === 'number' && prevEtaMin > 0
         ? env.ETA_SMOOTHING_ALPHA * rawMinutes + (1 - env.ETA_SMOOTHING_ALPHA) * prevEtaMin
@@ -51,6 +59,7 @@ export const etaService = {
       minutes: Math.max(1, Math.round(smoothed)),
       rawMinutes: +rawMinutes.toFixed(2),
       distanceKm: routeKm,
+      straightLineKm: straightKm,
       method,
     };
   },
@@ -65,11 +74,11 @@ export const etaService = {
     const riderLoc =
       riderLocOverride || (order.assignedRiderId ? await getRiderLocation(order.assignedRiderId) : null);
 
+    const sourceTs = riderLoc?.ts ? Number(riderLoc.ts) : Date.now();
     let result;
     let phase;
 
     if (!riderLoc) {
-      // Pre-pickup fallback: restaurant -> customer + prep/handoff
       phase = 'PREPARING';
       const prepLeft = order.status === ORDER_STATUS.READY ? 0 : Math.max(2, order.prepMinutes || 10);
       const est = await this.computeEta({
@@ -90,7 +99,6 @@ export const etaService = {
       });
       result = { ...est, phase };
     } else {
-      // Rider heading to restaurant, then to customer
       phase = 'TO_RESTAURANT';
       const leg1 = await this.computeEta({
         from: riderLoc,
@@ -113,27 +121,64 @@ export const etaService = {
         minutes: Math.max(1, Math.round(smoothed)),
         rawMinutes: +rawTotal.toFixed(2),
         distanceKm: +(leg1.distanceKm + leg2.distanceKm).toFixed(3),
+        straightLineKm: +(leg1.straightLineKm + leg2.straightLineKm).toFixed(3),
         method: leg1.method,
         phase,
       };
     }
 
+    const phaseRank = PHASE_RANK[phase] || 1;
+    const prevMinutes = order.eta?.minutes ?? null;
+    const driftMinutes = prevMinutes !== null ? +(result.minutes - prevMinutes).toFixed(1) : 0;
     const now = new Date();
-    await Order.updateOne(
-      { _id: order._id },
-      { $set: { eta: { ...result, updatedAt: now } } },
-    );
+
+    // Monotonic conditional update: never let an older location ping overwrite a newer ETA.
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        $or: [
+          { 'eta.sourceTs': null },
+          { 'eta.sourceTs': { $exists: false } },
+          { 'eta.phaseRank': { $lt: phaseRank } },
+          { 'eta.phaseRank': phaseRank, 'eta.sourceTs': { $lte: sourceTs } },
+        ],
+      },
+      {
+        $set: {
+          eta: {
+            ...result,
+            driftMinutes,
+            phaseRank,
+            sourceTs,
+            updatedAt: now,
+          },
+        },
+      },
+      { new: true },
+    ).lean();
+
+    if (!updatedOrder) {
+      // Stale calculation lost the monotonic race; skip publishing.
+      return null;
+    }
 
     const redis = getRedis();
     await redis
-      .set(REDIS_KEYS.orderEta(String(order._id)), JSON.stringify({ ...result, updatedAt: now.toISOString() }), 'EX', 3600)
+      .set(
+        REDIS_KEYS.orderEta(String(order._id)),
+        JSON.stringify({ ...result, driftMinutes, sourceTs, updatedAt: now.toISOString() }),
+        'EX',
+        3600,
+      )
       .catch(() => {});
 
     await publishRealtime([ROOMS.order(order._id), ROOMS.OPS], SOCKET_EVENTS.ETA_UPDATED, {
       orderId: String(order._id),
       etaMinutes: result.minutes,
       distanceKm: result.distanceKm,
+      straightLineKm: result.straightLineKm,
       phase: result.phase,
+      sourceTs,
     });
 
     return result;

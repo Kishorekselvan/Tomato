@@ -4,6 +4,13 @@ import { geoPoint, objectId } from '#shared/schemas/index.js';
 
 export const orderIdParam = z.object({ id: objectId });
 
+export const idempotencyKeySchema = z
+  .string()
+  .trim()
+  .min(1, 'Idempotency-Key cannot be empty')
+  .max(128, 'Idempotency-Key cannot exceed 128 characters')
+  .regex(/^[a-zA-Z0-9._:-]+$/, 'Idempotency-Key may only contain alphanumeric characters, ., _, :, and -');
+
 export const createOrderSchema = z.object({
   restaurant_id: objectId,
   items: z

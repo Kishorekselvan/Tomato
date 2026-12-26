@@ -35,6 +35,8 @@ const orderSchema = new mongoose.Schema(
     // Dispatch state (guarded by conditional updates inside transactions)
     assignedRiderId: { type: ObjectId, default: null, ref: 'Rider' },
     activeOfferId: { type: ObjectId, default: null, ref: 'Offer' },
+    /** Set exactly once, in the transaction that releases the assigned rider's active slot. */
+    capacityReleasedAt: { type: Date, default: null },
     triedRiderIds: { type: [ObjectId], default: [] },
     dispatch: {
       attempts: { type: Number, default: 0 },
@@ -61,6 +63,11 @@ const orderSchema = new mongoose.Schema(
       minutes: { type: Number, default: null },
       rawMinutes: { type: Number, default: null },
       distanceKm: { type: Number, default: null },
+      straightLineKm: { type: Number, default: null },
+      driftMinutes: { type: Number, default: null },
+      // Monotonic ordering of ETA writes: (phaseRank, sourceTs) must never go backwards.
+      phaseRank: { type: Number, default: null },
+      sourceTs: { type: Number, default: null },
       phase: { type: String, default: null },
       method: { type: String, default: null },
       updatedAt: { type: Date, default: null },
@@ -78,6 +85,8 @@ orderSchema.index({ customerId: 1, createdAt: -1 });
 orderSchema.index({ restaurantId: 1, status: 1, createdAt: -1 });
 orderSchema.index({ assignedRiderId: 1, status: 1 });
 orderSchema.index({ status: 1, updatedAt: 1 });
+// Tomato Sense cursor-paginated scans over active orders.
+orderSchema.index({ status: 1, _id: 1 });
 // Dispatch sweeper: READY orders without rider/offer.
 orderSchema.index({ status: 1, assignedRiderId: 1, activeOfferId: 1, readyAt: 1 });
 
