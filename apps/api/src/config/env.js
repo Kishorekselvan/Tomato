@@ -1,0 +1,81 @@
+import 'dotenv/config';
+import { z } from 'zod';
+
+const bool = (def) =>
+  z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === '' ? def : ['1', 'true', 'yes', 'on'].includes(v.toLowerCase())));
+const num = (def) =>
+  z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === '' ? def : Number(v)))
+    .pipe(z.number().finite());
+
+const schema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: num(5000),
+  LOG_LEVEL: z.string().default('info'),
+  MONGO_URI: z.string().default('mongodb://localhost:27017/tomato_live?replicaSet=rs0'),
+  REDIS_URL: z.string().default('redis://localhost:6379'),
+  JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
+  JWT_EXPIRES_IN: z.string().default('12h'),
+  BCRYPT_ROUNDS: num(10),
+  CORS_ORIGINS: z.string().default('*'),
+  RATE_LIMIT_WINDOW_MS: num(60_000),
+  RATE_LIMIT_MAX: num(6000),
+  WEBHOOK_SECRET: z.string().min(8),
+  WEBHOOK_TOLERANCE_SEC: num(300),
+  PAYMENT_CURRENCY: z.string().default('INR'),
+  ENABLE_EVAL_ENDPOINT: bool(false),
+  EVAL_API_KEY: z.string().optional(),
+  // Dispatch
+  OFFER_TTL_SEC: num(30),
+  DISPATCH_RADIUS_KM: num(8),
+  DISPATCH_CANDIDATE_LIMIT: num(50),
+  DISPATCH_RETRY_BASE_MS: num(2000),
+  DISPATCH_RETRY_MAX_MS: num(30_000),
+  DISPATCH_MAX_RETRIES: num(30),
+  DISPATCH_STRATEGY: z.enum(['nearest', 'enhanced']).default('nearest'),
+  DISPATCH_CONCURRENCY: num(16),
+  // Presence & location
+  RIDER_OFFLINE_AFTER_SEC: num(60),
+  LOCATION_MAX_AGE_SEC: num(30),
+  LOCATION_MAX_FUTURE_SEC: num(10),
+  LOCATION_SNAPSHOT_INTERVAL_SEC: num(30),
+  // ETA
+  AVG_URBAN_SPEED_KMPH: num(22),
+  TRAFFIC_MULTIPLIER: num(1.25),
+  ROUTE_DETOUR_FACTOR: num(1.35),
+  HANDOFF_BUFFER_MIN: num(3),
+  ETA_SMOOTHING_ALPHA: num(0.4),
+  ETA_MIN_MOVE_METERS: num(50),
+  DEFAULT_SLA_MIN: num(40),
+  // Tomato Sense
+  DELAY_THRESHOLD_MIN: num(5),
+  STATIONARY_THRESHOLD_MIN: num(3),
+  STATIONARY_RADIUS_M: num(40),
+  LONG_DISTANCE_KM: num(8),
+  DELAY_SCAN_INTERVAL_SEC: num(30),
+  // Outbox
+  OUTBOX_POLL_MS: num(250),
+  OUTBOX_BATCH_SIZE: num(200),
+  OUTBOX_MAX_ATTEMPTS: num(10),
+  // AI support
+  AI_PROVIDER: z.enum(['gemini', 'none']).default('none'),
+  AI_API_KEY: z.string().optional(),
+  AI_MODEL: z.string().default('gemini-2.5-flash'),
+  AI_TIMEOUT_MS: num(8000),
+});
+
+const parsed = schema.safeParse(process.env);
+if (!parsed.success) {
+  // eslint-disable-next-line no-console
+  console.error('Invalid environment configuration:', parsed.error.flatten().fieldErrors);
+  throw new Error('Invalid environment configuration');
+}
+
+export const env = Object.freeze(parsed.data);
+export const isTest = env.NODE_ENV === 'test';
+export const isProd = env.NODE_ENV === 'production';

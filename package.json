@@ -1,0 +1,52 @@
+{
+  "name": "tomato-live",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tomato Live - food delivery dispatch, rider assignment and live tracking backend",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "imports": {
+    "#shared/*": "./packages/shared/*",
+    "#api/*": "./apps/api/src/*"
+  },
+  "scripts": {
+    "start:api": "node apps/api/src/server.js",
+    "start:worker": "node apps/worker/src/worker.js",
+    "dev:api": "node --watch apps/api/src/server.js",
+    "dev:worker": "node --watch apps/worker/src/worker.js",
+    "seed": "node scripts/seed.js",
+    "simulate": "node scripts/simulate-deliveries.js",
+    "benchmark": "node scripts/benchmark.js",
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit",
+    "test:race": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit apps/api/tests/race.test.js",
+    "web:install": "npm --prefix apps/web install",
+    "web:dev": "npm --prefix apps/web run dev",
+    "web:build": "npm --prefix apps/web run build"
+  },
+  "dependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
+    "bcrypt": "^6.0.0",
+    "bullmq": "^5.34.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "ioredis": "^5.4.2",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.9.0",
+    "pino": "^9.6.0",
+    "pino-http": "^10.4.0",
+    "socket.io": "^4.8.1",
+    "swagger-ui-express": "^5.0.1",
+    "uuid": "^11.0.5",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "socket.io-client": "^4.8.1",
+    "supertest": "^7.0.0"
+  }
+}
