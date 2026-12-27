@@ -3,7 +3,7 @@ services:
     image: mongo:8.0
     command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
     ports:
-      - "27018:27017"
+      - "127.0.0.1:27018:27017"
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 5s
@@ -27,7 +27,7 @@ services:
   redis-test:
     image: redis:7-alpine
     ports:
-      - "6381:6379"
+      - "127.0.0.1:6381:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -35,10 +35,9 @@ services:
       retries: 20
 
   test-runner:
-    image: node:22-bookworm-slim
-    working_dir: /app
-    volumes:
-      - .:/app
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.test
     environment:
       NODE_ENV: test
       MONGO_URI: mongodb://mongo-test:27017/tomato_live_test?replicaSet=rs0

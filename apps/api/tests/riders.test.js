@@ -56,4 +56,21 @@ describe('RIDERS LOCATION & AVAILABILITY', () => {
     expect(reasons[r1.id]).toBe('RIDER_OFFLINE');
     expect(reasons[r2.id]).toBe('NO_CAPACITY');
   });
+
+  test('progressive candidate search finds rider #201 when first 200 nearest riders are unavailable', async () => {
+    const evalRes = await api()
+      .post('/api/eval/actors')
+      .send({ riders: 205, restaurants: 0, customers: 0, near: { lat: 13.0827, lng: 80.2707 }, rider_capacity: 1 })
+      .expect(201);
+
+    const riders = evalRes.body.riders;
+    // Mark the 204 nearest riders full capacity, leaving 1 rider eligible
+    const fullIds = riders.slice(0, 204).map((r) => r.id);
+    const freeId = riders[204].id;
+    await Rider.updateMany({ _id: { $in: fullIds } }, { $set: { activeOrders: 1 } });
+
+    const { eligible } = await availabilityService.findEligibleNear({ lat: 13.0827, lng: 80.2707 }, { minEligible: 1 });
+    expect(eligible.length).toBeGreaterThanOrEqual(1);
+    expect(eligible.some((e) => e.riderId === freeId)).toBe(true);
+  });
 });

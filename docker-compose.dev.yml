@@ -1,0 +1,9 @@
+# Local development override: binds MongoDB and Redis to loopback (127.0.0.1) only.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+services:
+  mongo:
+    ports:
+      - "127.0.0.1:27017:27017"
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"

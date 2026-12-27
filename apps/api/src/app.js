@@ -22,10 +22,17 @@ import { analyticsRoutes } from './modules/analytics/analytics.routes.js';
 import { supportRoutes } from './modules/support/support.routes.js';
 import { evalRoutes } from './modules/eval/eval.routes.js';
 
+function resolveTrustProxy(val) {
+  if (val === 'false' || val === '0') return false;
+  if (val === 'true') return true;
+  if (/^\d+$/.test(val)) return Number(val);
+  return val.includes(',') ? val.split(',').map((s) => s.trim()) : val;
+}
+
 export function createApp() {
   const app = express();
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', resolveTrustProxy(env.TRUST_PROXY));
   app.use(requestId);
   app.use(helmet({ contentSecurityPolicy: false }));
 

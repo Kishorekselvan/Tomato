@@ -2,13 +2,23 @@ services:
   mongo:
     image: mongo:8.0
     restart: unless-stopped
-    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
-    ports:
-      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:?MONGO_ROOT_USER must be set}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?MONGO_ROOT_PASSWORD must be set}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ ! -f /data/db/replica.key ]; then
+          openssl rand -base64 756 > /data/db/replica.key
+          chmod 400 /data/db/replica.key
+          chown mongodb:mongodb /data/db/replica.key
+        fi
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --auth --keyFile /data/db/replica.key
     volumes:
       - mongo_data:/data/db
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      test: ["CMD-SHELL", "mongosh --quiet -u \"$$MONGO_INITDB_ROOT_USERNAME\" -p \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"db.adminCommand('ping').ok\" | grep -q 1"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -19,28 +29,30 @@ services:
       mongo:
         condition: service_healthy
     restart: "no"
+    environment:
+      MONGO_ROOT_USER: ${MONGO_ROOT_USER:?MONGO_ROOT_USER must be set}
+      MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?MONGO_ROOT_PASSWORD must be set}
     entrypoint:
-      - mongosh
-      - --host
-      - mongo:27017
-      - --eval
+      - /bin/sh
+      - -c
       - |
-        try {
-          rs.status();
-        } catch (e) {
-          rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo:27017' }] });
-        }
+        mongosh --host mongo:27017 -u "$$MONGO_ROOT_USER" -p "$$MONGO_ROOT_PASSWORD" --authenticationDatabase admin --eval "
+          try { rs.status(); } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo:27017' }] }); }
+        "
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    ports:
-      - "6379:6379"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    command:
+      - /bin/sh
+      - -c
+      - exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -55,11 +67,12 @@ services:
     environment:
       NODE_ENV: production
       PORT: 5000
-      MONGO_URI: mongodb://mongo:27017/tomato_live?replicaSet=rs0
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (min 32 chars; see .env.example)}
+      MONGO_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/tomato_live?authSource=admin&replicaSet=rs0
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (min 32 chars)}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
-      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+      TRUST_PROXY: ${TRUST_PROXY:-loopback}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET must be set}
       ENABLE_EVAL_ENDPOINT: ${ENABLE_EVAL_ENDPOINT:-false}
       EVAL_API_KEY: ${EVAL_API_KEY:-}
     depends_on:
@@ -80,10 +93,10 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
-      MONGO_URI: mongodb://mongo:27017/tomato_live?replicaSet=rs0
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (min 32 chars; see .env.example)}
-      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+      MONGO_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/tomato_live?authSource=admin&replicaSet=rs0
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (min 32 chars)}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET must be set}
       DISPATCH_CONCURRENCY: ${DISPATCH_CONCURRENCY:-16}
     depends_on:
       mongo-init:

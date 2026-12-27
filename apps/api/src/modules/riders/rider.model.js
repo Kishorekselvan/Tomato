@@ -28,6 +28,7 @@ const riderSchema = new mongoose.Schema(
       lat: Number,
       lng: Number,
       at: Date,
+      ts: Number,
     },
   },
   { timestamps: true, versionKey: false },

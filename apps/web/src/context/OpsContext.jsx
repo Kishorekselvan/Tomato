@@ -10,6 +10,7 @@ export function OpsProvider({ children }) {
   const [eventsLog, setEventsLog] = useState([]);
   const [error, setError] = useState(null);
   const latestLocVersionRef = useRef(new Map());
+  const latestOrderVersionRef = useRef(new Map());
 
   const saveToken = (t) => {
     setToken(t);
@@ -34,6 +35,11 @@ export function OpsProvider({ children }) {
         const prevVer = latestLocVersionRef.current.get(payload.riderId);
         if (prevVer !== undefined && payload.version <= prevVer) return;
         latestLocVersionRef.current.set(payload.riderId, payload.version);
+      }
+      if ((type === 'order.status.updated' || type === 'order.delivered') && payload.orderId && typeof payload.version === 'number') {
+        const prevOrderVer = latestOrderVersionRef.current.get(payload.orderId);
+        if (prevOrderVer !== undefined && payload.version <= prevOrderVer) return;
+        latestOrderVersionRef.current.set(payload.orderId, payload.version);
       }
       setEventsLog((prev) => [{ type, payload, at: new Date().toLocaleTimeString() }, ...prev].slice(0, 40));
       if (type !== 'rider.location.updated') {

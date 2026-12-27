@@ -37,8 +37,16 @@ local prevTsStr = redis.call('HGET', KEYS[3], 'ts')
 local incomingTs = tonumber(ARGV[6])
 if prevTsStr then
   local prevTs = tonumber(prevTsStr)
-  if prevTs and incomingTs < prevTs then
-    return {0, prevTsStr}
+  if prevTs then
+    if incomingTs < prevTs then
+      return {0, prevTsStr}
+    end
+    if incomingTs == prevTs then
+      -- Deterministic equal-timestamp handling: refresh presence, do not overwrite coordinates.
+      redis.call('ZADD', KEYS[2], ARGV[7], ARGV[1])
+      redis.call('HSET', KEYS[3], 'receivedAt', ARGV[7])
+      return {2, prevTsStr}
+    end
   end
 end
 
@@ -88,8 +96,11 @@ export async function upsertRiderLocation(riderId, ping, redis = getRedis()) {
     String(TRAIL_LENGTH - 1),
   );
 
+  const code = Number(accepted);
   return {
-    accepted: Number(accepted) === 1,
+    accepted: code === 1 || code === 2,
+    changed: code === 1,
+    duplicate: code === 2,
     ts: Number(recordedTs),
     receivedAt: serverReceiptMs,
   };
@@ -197,6 +208,23 @@ export async function removeRiderOrder(riderId, orderId, redis = getRedis()) {
 
 export async function getRiderOrders(riderId, redis = getRedis()) {
   return redis.smembers(REDIS_KEYS.riderOrders(String(riderId)));
+}
+
+export async function reconcileSingleRiderOrders(riderId, expectedOrderIds, redis = getRedis()) {
+  const key = REDIS_KEYS.riderOrders(String(riderId));
+  const current = await redis.smembers(key);
+  const currentSet = new Set(current);
+  const expectedSet = new Set(expectedOrderIds.map(String));
+  const matches = currentSet.size === expectedSet.size && [...expectedSet].every((id) => currentSet.has(id));
+  if (matches) return false;
+  const pipe = redis.pipeline();
+  pipe.del(key);
+  if (expectedSet.size > 0) {
+    pipe.sadd(key, ...expectedSet);
+    pipe.expire(key, 24 * 3600);
+  }
+  await pipe.exec();
+  return true;
 }
 
 async function scanKeys(pattern, redis) {

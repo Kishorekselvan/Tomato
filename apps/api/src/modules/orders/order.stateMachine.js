@@ -118,11 +118,12 @@ export async function transitionOrder({ orderId, toStatus, actor, reason = null,
     }
 
     // --- capacity side effects (all strict) ---
+    let cancelledOffer = null;
     if (releasesRider) {
       await capacityLedger.releaseActiveAssignment(session, order.assignedRiderId, { delivered: toStatus === DELIVERED });
     }
     if (toStatus === CANCELLED && order.activeOfferId) {
-      const cancelledOffer = await Offer.findOneAndUpdate(
+      cancelledOffer = await Offer.findOneAndUpdate(
         { _id: order.activeOfferId, status: OFFER_STATUS.PENDING, reservationReleasedAt: null, reservationConvertedAt: null },
         { $set: { status: OFFER_STATUS.CANCELLED, respondedAt: now, reservationReleasedAt: now } },
         { new: true, session },
@@ -163,6 +164,22 @@ export async function transitionOrder({ orderId, toStatus, actor, reason = null,
         },
       }),
     ];
+
+    if (cancelledOffer) {
+      outboxToPublish.push(
+        await recordOutbox(session, {
+          type: OUTBOX_EVENTS.OFFER_CANCELLED,
+          aggregateType: 'Offer',
+          aggregateId: cancelledOffer._id,
+          payload: {
+            offerId: String(cancelledOffer._id),
+            orderId: String(order._id),
+            customerId: String(order.customerId),
+            riderId: String(cancelledOffer.riderId),
+          },
+        }),
+      );
+    }
 
     if (toStatus === READY) {
       outboxToPublish.push(

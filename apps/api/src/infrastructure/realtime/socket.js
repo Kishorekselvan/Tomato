@@ -4,16 +4,14 @@ import { REDIS_KEYS, ROLES } from '#shared/constants/index.js';
 import { ROOMS, SOCKET_EVENTS } from '#shared/events/index.js';
 import { env } from '../../config/env.js';
 import { logger } from '../../config/logger.js';
-import { createRedisConnection, getRedis } from '../redis/client.js';
-import { getRiderLocation } from '../redis/geo.js';
+import { createRedisConnection } from '../redis/client.js';
+import { getLastSeen, getRiderLocation, isOnline } from '../redis/geo.js';
 import { verifyAccessToken } from '../../middleware/auth.js';
 import { Order } from '../../modules/orders/order.model.js';
 import { presentOrder } from '../../modules/orders/order.presenter.js';
 
 let ioInstance;
-let pubClient;
-let subClient;
-let realtimeSub;
+const realtimeHandles = [];
 
 // SSE subscribers keyed by orderId -> Set<res>
 const sseClients = new Map();
@@ -56,10 +54,25 @@ export async function canJoinOrderRoom(user, orderId) {
 }
 
 export async function buildOrderSnapshot(order) {
-  const riderLocation = order.assignedRiderId ? await getRiderLocation(order.assignedRiderId) : null;
+  let riderLocation = null;
+  let riderOnline = false;
+  let riderLocationStale = false;
+  if (order.assignedRiderId) {
+    const riderId = String(order.assignedRiderId);
+    const [loc, lastSeenMap] = await Promise.all([getRiderLocation(riderId), getLastSeen([riderId])]);
+    riderOnline = isOnline(lastSeenMap.get(riderId) ?? null);
+    if (loc && riderOnline) {
+      const ageSec = loc.receivedAt ? Math.max(0, Math.round((Date.now() - loc.receivedAt) / 1000)) : null;
+      riderLocation = { ...loc, age_sec: ageSec };
+    } else if (loc && !riderOnline) {
+      riderLocationStale = true;
+    }
+  }
   return {
     order: presentOrder(order),
     rider_location: riderLocation,
+    rider_online: riderOnline,
+    rider_location_stale: riderLocationStale,
     eta_minutes: order.eta?.minutes ?? null,
   };
 }
@@ -71,16 +84,17 @@ export async function initRealtime(httpServer) {
     transports: ['websocket', 'polling'],
   });
 
-  pubClient = createRedisConnection('socket-adapter-pub');
-  subClient = pubClient.duplicate();
-  io.adapter(createAdapter(pubClient, subClient));
+  const pub = createRedisConnection('socket-adapter-pub');
+  const sub = pub.duplicate();
+  io.adapter(createAdapter(pub, sub));
 
-  // Subscribe to worker/API realtime broadcasts and fan out to local Socket.IO rooms + SSE.
+  // Subscribe to worker/API realtime broadcasts and fan out ONLY to local Socket.IO clients
+  // (`io.local.to(...)`) so multiple API instances do not re-broadcast across the Redis adapter.
   // Gateway-side monotonic guard drops stale or duplicate rider location events.
   const latestLocVersion = new Map();
-  realtimeSub = createRedisConnection('realtime-sub', { forBullMQ: true });
-  await realtimeSub.subscribe(REDIS_KEYS.REALTIME_CHANNEL);
-  realtimeSub.on('message', (_channel, raw) => {
+  const rtSub = createRedisConnection('realtime-sub', { forBullMQ: true });
+  await rtSub.subscribe(REDIS_KEYS.REALTIME_CHANNEL);
+  rtSub.on('message', (_channel, raw) => {
     try {
       const { rooms, event } = JSON.parse(raw);
       if (event.type === SOCKET_EVENTS.RIDER_LOCATION_UPDATED && event.riderId && typeof event.version === 'number') {
@@ -91,7 +105,7 @@ export async function initRealtime(httpServer) {
         latestLocVersion.set(event.riderId, event.version);
       }
       for (const room of rooms) {
-        io.to(room).emit(event.type, event);
+        io.local.to(room).emit(event.type, event);
       }
       dispatchToSse(rooms, event);
     } catch (err) {
@@ -142,6 +156,16 @@ export async function initRealtime(httpServer) {
     });
   });
 
+  const closeHandle = async () => {
+    await new Promise((resolve) => io.close(() => resolve()));
+    await Promise.allSettled([
+      rtSub.quit().catch(() => {}),
+      pub.quit().catch(() => {}),
+      sub.quit().catch(() => {}),
+    ]);
+  };
+  realtimeHandles.push(closeHandle);
+  io.closeClusterInstance = closeHandle;
   ioInstance = io;
   return io;
 }
@@ -151,18 +175,9 @@ export function getIO() {
 }
 
 export async function closeRealtime() {
-  if (ioInstance) {
-    await new Promise((resolve) => ioInstance.close(() => resolve()));
-    ioInstance = undefined;
-  }
-  await Promise.allSettled([
-    realtimeSub?.quit().catch(() => {}),
-    pubClient?.quit().catch(() => {}),
-    subClient?.quit().catch(() => {}),
-  ]);
-  realtimeSub = undefined;
-  pubClient = undefined;
-  subClient = undefined;
+  const handles = realtimeHandles.splice(0);
+  await Promise.allSettled(handles.map((fn) => fn()));
+  ioInstance = undefined;
   for (const set of sseClients.values()) {
     for (const res of set) res.end();
   }

@@ -18,13 +18,17 @@ Node.js 22 (ESM) · Express · MongoDB 8 (Replica Set) + Mongoose · Redis + ior
 
 ## Quick Start (Docker Compose)
 
-1. Copy `.env.example` to `.env` (optional; `docker-compose.yml` provides working defaults):
+1. Copy `.env.example` to `.env` and set strong secrets (`MONGO_ROOT_USER`, `MONGO_ROOT_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET` >= 32 chars, `WEBHOOK_SECRET`):
    ```bash
    cp .env.example .env
    ```
-2. Start all services (MongoDB replica set `rs0` initializes automatically via `mongo-init`):
+2. Start all services (MongoDB replica set `rs0` with auth & keyfile initializes automatically via `mongo-init`; MongoDB and Redis stay on the private Docker network):
    ```bash
    docker compose up --build
+   ```
+   For local development with loopback-only database port bindings (`127.0.0.1:27017` and `127.0.0.1:6379`):
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
    ```
 3. Verify health & Swagger UI:
    - API Health: `http://localhost:5000/health`
@@ -77,15 +81,24 @@ npm run seed
 
 ## Testing, Simulator & Benchmark
 ```bash
-# Automated Jest + Supertest suite (includes 100x100 critical race test)
+# Isolated Docker test infrastructure (mongo-test rs0 + redis-test)
+npm run test:infra:up
+npm run test:docker     # runs full Jest suite inside dedicated test-runner container
+npm run test:infra:down
+
+# Or run Jest directly against local MongoDB rs0 + Redis:
 npm test
+npm run test:race       # race, concurrency & reliability suites
 
 # Delivery simulator (200 orders, 100 riders, capacity 2, 5s GPS pings)
 npm run simulate -- --orders 200 --riders 100 --capacity 2
 
-# 300-order / 100-rider / capacity-2 benchmark (120s target)
+# 300-order / 100-rider / capacity-2 benchmark (120s target, isolated synthetic data)
 npm run benchmark
 ```
+
+## Initial Administrator Seeding
+`npm run seed` is restricted to non-production environments by default and reads `SEED_ADMIN_EMAIL` and `SEED_ADMIN_PASSWORD` from the environment (never printing credentials or tokens). To seed in production, set `ALLOW_PRODUCTION_SEED=true` and `SEED_ADMIN_PASSWORD` (>= 12 chars) explicitly.
 
 ## Documentation
 - [Architecture](docs/architecture.md)

@@ -138,6 +138,28 @@ describe('PAYMENTS WEBHOOK', () => {
     expect(fetched.body.status).toBe('PLACED');
   });
 
+  test('payment success racing with customer cancellation never leaves order both cancelled and placed', async () => {
+    const { order, customerToken } = await createPendingOrder(450);
+    const raw = JSON.stringify({
+      id: `evt_cancel_race_${order.id}`,
+      type: 'payment.succeeded',
+      data: { order_id: order.id, amount: 450 },
+    });
+
+    const [payRes, cancelRes] = await Promise.all([
+      api().post('/api/payments/webhook').set('Content-Type', 'application/json').set('X-Signature', signWebhookPayload(raw)).send(raw),
+      api().post(`/api/orders/${order.id}/status`).set('Authorization', `Bearer ${customerToken}`).send({ status: 'CANCELLED', reason: 'Changed mind' }),
+    ]);
+
+    const final = await api().get(`/api/orders/${order.id}`).set('Authorization', `Bearer ${customerToken}`).expect(200);
+    expect(['PLACED', 'CANCELLED']).toContain(final.body.status);
+    if (final.body.status === 'CANCELLED') {
+      expect(cancelRes.status).toBe(200);
+    } else {
+      expect(payRes.status).toBe(200);
+    }
+  });
+
   test('rejects incorrect amount (422) and duplicate payment with different event ID (409)', async () => {
     const { order } = await createPendingOrder(450);
 

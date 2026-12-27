@@ -8,6 +8,7 @@ import {
   getRiderOrders,
   isOnline,
   getLastSeen,
+  reconcileSingleRiderOrders,
   upsertRiderLocation,
 } from '../../infrastructure/redis/geo.js';
 import { publishRealtime } from '../../infrastructure/realtime/publisher.js';
@@ -22,6 +23,8 @@ export const riderService = {
     if (!rider) throw Errors.notFound('Rider');
     const [loc, lastSeenMap] = await Promise.all([getRiderLocation(riderId), getLastSeen([riderId])]);
     const lastSeen = lastSeenMap.get(String(riderId)) ?? null;
+    const online = isOnline(lastSeen);
+    const locAgeSec = loc?.receivedAt ? Math.max(0, Math.round((Date.now() - loc.receivedAt) / 1000)) : null;
     return {
       id: String(rider._id),
       name: rider.name,
@@ -30,9 +33,11 @@ export const riderService = {
       active_orders: rider.activeOrders,
       reserved_slots: rider.reservedSlots,
       available_capacity: Math.max(0, rider.capacity - rider.activeOrders - rider.reservedSlots),
-      online: isOnline(lastSeen),
+      online,
       last_seen: lastSeen ? new Date(lastSeen).toISOString() : null,
-      location: loc,
+      location: online ? loc : null,
+      location_stale: Boolean(loc && !online),
+      location_age_sec: locAgeSec,
       stats: rider.stats,
     };
   },
@@ -56,7 +61,7 @@ export const riderService = {
     }
 
     const prevLoc = await getRiderLocation(riderId);
-    const { accepted, ts: latestTs } = await upsertRiderLocation(riderId, {
+    const { accepted, changed, duplicate, ts: latestTs } = await upsertRiderLocation(riderId, {
       lat: ping.lat,
       lng: ping.lng,
       heading: ping.heading,
@@ -71,28 +76,29 @@ export const riderService = {
       );
     }
 
-    // Periodically persist a snapshot in MongoDB (do NOT write every 5s ping to MongoDB).
+    // Periodically persist a conditional snapshot in MongoDB (only if ts is newer).
     const lastSnapAt = rider.lastKnownLocation?.at ? new Date(rider.lastKnownLocation.at).getTime() : 0;
-    if (nowMs - lastSnapAt >= env.LOCATION_SNAPSHOT_INTERVAL_SEC * 1000) {
+    if (changed && nowMs - lastSnapAt >= env.LOCATION_SNAPSHOT_INTERVAL_SEC * 1000) {
       riderRepository
-        .updateLastKnownLocation(riderId, { lat: ping.lat, lng: ping.lng, at: new Date(nowMs) })
+        .updateLastKnownLocation(riderId, { lat: ping.lat, lng: ping.lng, at: new Date(nowMs), ts: pingTs })
         .catch(() => {});
     }
 
     // Fan out realtime location & ETA updates for active orders assigned to this rider.
-    // MongoDB remains authoritative: if Redis set is empty or partial compared to rider.activeOrders,
-    // query MongoDB and repair the Redis set.
+    // MongoDB remains authoritative: compare actual membership when rider has active orders.
     const movedMeters = prevLoc ? haversineKm(prevLoc, ping) * 1000 : Infinity;
     let activeOrderIds = await getRiderOrders(riderId).catch(() => []);
-    if (rider.activeOrders > 0 && activeOrderIds.length !== rider.activeOrders) {
+    if (rider.activeOrders > 0) {
       const dbOrders = await Order.find(
         { assignedRiderId: riderId, status: { $in: ['READY', 'PICKED_UP'] } },
         { _id: 1 },
       ).lean();
-      activeOrderIds = dbOrders.map((o) => String(o._id));
+      const mongoIds = dbOrders.map((o) => String(o._id));
+      reconcileSingleRiderOrders(riderId, mongoIds).catch(() => {});
+      activeOrderIds = mongoIds;
     }
 
-    if (activeOrderIds.length) {
+    if (changed && activeOrderIds.length) {
       const orderRooms = activeOrderIds.map((oid) => ROOMS.order(oid));
       await publishRealtime([...orderRooms, ROOMS.OPS], SOCKET_EVENTS.RIDER_LOCATION_UPDATED, {
         riderId: String(riderId),
@@ -112,7 +118,7 @@ export const riderService = {
           ),
         );
       }
-    } else {
+    } else if (changed) {
       await publishRealtime(ROOMS.OPS, SOCKET_EVENTS.RIDER_LOCATION_UPDATED, {
         riderId: String(riderId),
         lat: ping.lat,
@@ -126,10 +132,11 @@ export const riderService = {
 
     return {
       rider_id: String(riderId),
-      lat: ping.lat,
-      lng: ping.lng,
+      lat: duplicate && prevLoc ? prevLoc.lat : ping.lat,
+      lng: duplicate && prevLoc ? prevLoc.lng : ping.lng,
       online: true,
-      updated_at: new Date(pingTs).toISOString(),
+      duplicate,
+      updated_at: new Date(latestTs).toISOString(),
     };
   },
 

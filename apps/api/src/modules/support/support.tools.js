@@ -1,6 +1,6 @@
 import { ROLES } from '#shared/constants/index.js';
 import { Errors } from '../../shared/errors.js';
-import { getRiderLocation } from '../../infrastructure/redis/geo.js';
+import { getLastSeen, getRiderLocation, isOnline } from '../../infrastructure/redis/geo.js';
 import { orderRepository } from '../orders/order.repository.js';
 import { presentOrderEvent } from '../orders/order.presenter.js';
 import { etaService } from '../tracking/eta.service.js';
@@ -48,14 +48,28 @@ export function createSupportTools(actor, orderId) {
     async getRiderLocation() {
       const o = await ensureOrder();
       if (!o.assignedRiderId) return { available: false, reason: 'NO_RIDER_ASSIGNED' };
-      const loc = await getRiderLocation(o.assignedRiderId);
+      const riderId = String(o.assignedRiderId);
+      const [loc, lastSeenMap] = await Promise.all([getRiderLocation(riderId), getLastSeen([riderId])]);
       if (!loc) return { available: false, reason: 'LOCATION_UNAVAILABLE' };
+
+      const lastSeen = lastSeenMap.get(riderId) ?? null;
+      const ageSec = loc.receivedAt ? Math.max(0, Math.round((Date.now() - loc.receivedAt) / 1000)) : null;
+      if (!isOnline(lastSeen)) {
+        return {
+          available: false,
+          stale: true,
+          reason: 'RIDER_OFFLINE',
+          location_age_sec: ageSec,
+        };
+      }
       return {
         available: true,
-        rider_id: String(o.assignedRiderId),
+        stale: false,
+        rider_id: riderId,
         lat: loc.lat,
         lng: loc.lng,
         speed: loc.speed,
+        location_age_sec: ageSec,
         updated_at: new Date(loc.ts).toISOString(),
       };
     },

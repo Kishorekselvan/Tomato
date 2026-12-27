@@ -30,11 +30,13 @@ export async function processNotificationJob(job) {
         orderId: payload.orderId,
         from: payload.from,
         to: payload.to,
+        version: payload.version ?? null,
         reason: payload.reason ?? null,
       });
       if (payload.to === ORDER_STATUS.DELIVERED) {
         await publishRealtime(rooms, SOCKET_EVENTS.ORDER_DELIVERED, {
           orderId: payload.orderId,
+          version: payload.version ?? null,
         });
       }
       break;
