@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { io } from 'socket.io-client';
-import { API_URL } from '../services/api.js';
+import { API_URL } from '../config/api.js';
 
 export function useOpsSocket(token, onEvent) {
   const [connected, setConnected] = useState(false);

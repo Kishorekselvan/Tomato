@@ -37,8 +37,7 @@ jobs:
         working-directory: apps/web
         run: npm run build
         env:
-          VITE_API_URL: ${{ vars.VITE_API_URL }}
-          VITE_BASE_PATH: ${{ vars.VITE_BASE_PATH || '/' }}
+          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://tomato-live-api-vf10.onrender.com' }}
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
