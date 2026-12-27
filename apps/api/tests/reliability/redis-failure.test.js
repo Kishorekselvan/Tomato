@@ -46,11 +46,12 @@ describe('RELIABILITY: REDIS RIDER-ORDER INDEX RECOVERY', () => {
     });
     expect(await getRiderOrders(rider.id)).toContain(String(order._id));
 
-    // Simulate Redis restart / flush
-    await getRedis().flushdb();
+    // Simulate partial / stale Redis sets: remove rider's key AND inject a stale key for a non-existent rider
+    await getRedis().del(`tomato:rider:${rider.id}:orders`);
+    await getRedis().sadd('tomato:rider:stale-rider-id:orders', 'stale-order-id');
     expect(await getRiderOrders(rider.id)).toEqual([]);
 
-    // Periodic reconciliation rebuilds Redis index from authoritative MongoDB
+    // Periodic reconciliation using SCAN repairs missing & stale associations from authoritative MongoDB
     const active = await Order.find(
       { status: { $in: ['READY', 'PICKED_UP'] }, assignedRiderId: { $ne: null } },
       { _id: 1, assignedRiderId: 1 },
@@ -61,8 +62,10 @@ describe('RELIABILITY: REDIS RIDER-ORDER INDEX RECOVERY', () => {
       if (!byRider.has(rid)) byRider.set(rid, []);
       byRider.get(rid).push(String(o._id));
     }
-    await reconcileRiderOrderIndex(byRider);
+    const repaired = await reconcileRiderOrderIndex(byRider);
+    expect(repaired).toBeGreaterThanOrEqual(2);
 
     expect(await getRiderOrders(rider.id)).toContain(String(order._id));
+    expect(await getRiderOrders('stale-rider-id')).toEqual([]);
   });
 });

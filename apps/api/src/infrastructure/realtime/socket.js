@@ -76,11 +76,20 @@ export async function initRealtime(httpServer) {
   io.adapter(createAdapter(pubClient, subClient));
 
   // Subscribe to worker/API realtime broadcasts and fan out to local Socket.IO rooms + SSE.
+  // Gateway-side monotonic guard drops stale or duplicate rider location events.
+  const latestLocVersion = new Map();
   realtimeSub = createRedisConnection('realtime-sub', { forBullMQ: true });
   await realtimeSub.subscribe(REDIS_KEYS.REALTIME_CHANNEL);
   realtimeSub.on('message', (_channel, raw) => {
     try {
       const { rooms, event } = JSON.parse(raw);
+      if (event.type === SOCKET_EVENTS.RIDER_LOCATION_UPDATED && event.riderId && typeof event.version === 'number') {
+        const prev = latestLocVersion.get(event.riderId);
+        if (prev !== undefined && event.version <= prev) {
+          return;
+        }
+        latestLocVersion.set(event.riderId, event.version);
+      }
       for (const room of rooms) {
         io.to(room).emit(event.type, event);
       }

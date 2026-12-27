@@ -15,7 +15,7 @@ EXPRESS API GATEWAY (apps/api/src/server.js)
    ├── Riders & Location (Redis Lua atomic GEOADD/ZADD/HSET/LPUSH + presence)
    ├── Tracking & ETA (Socket.IO Redis adapter + SSE buffered snapshot + monotonic ETA)
    ├── Tomato Sense (Cursor-paginated deterministic delay intelligence)
-   ├── AI Support (Model-driven function calling + deterministic fallback)
+   ├── Tomato Intelligence Engine (Intent classifier + controlled tools)
    └── Evaluation Harness (/api/eval/actors)
    │
    ├──────────────────────────┬──────────────────────────┐

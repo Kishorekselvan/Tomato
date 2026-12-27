@@ -54,19 +54,16 @@ const schema = z.object({
   DEFAULT_SLA_MIN: num(40),
   // Tomato Sense
   DELAY_THRESHOLD_MIN: num(5),
+  DISPATCH_DELAY_THRESHOLD_MIN: num(5),
   STATIONARY_THRESHOLD_MIN: num(3),
   STATIONARY_RADIUS_M: num(40),
+  TRAFFIC_SPEED_THRESHOLD_KMPH: num(10),
   LONG_DISTANCE_KM: num(8),
   DELAY_SCAN_INTERVAL_SEC: num(30),
   // Outbox
   OUTBOX_POLL_MS: num(250),
   OUTBOX_BATCH_SIZE: num(200),
   OUTBOX_MAX_ATTEMPTS: num(10),
-  // AI support
-  AI_PROVIDER: z.enum(['gemini', 'none']).default('none'),
-  AI_API_KEY: z.string().optional(),
-  AI_MODEL: z.string().default('gemini-2.5-flash'),
-  AI_TIMEOUT_MS: num(8000),
 });
 
 const parsed = schema.safeParse(process.env);

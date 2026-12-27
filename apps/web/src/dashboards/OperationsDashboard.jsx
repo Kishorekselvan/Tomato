@@ -61,11 +61,11 @@ export function OperationsDashboard() {
               {overview.delayed_orders.map((d) => (
                 <li key={d.order_id} style={{ padding: '8px 0', borderBottom: '1px solid #1f2937' }}>
                   <div>
-                    <strong style={{ color: '#f87171' }}>{d.reason}</strong> (+{d.predicted_delay_minutes} min,{' '}
-                    {Math.round(d.confidence * 100)}%)
+                    <strong style={{ color: '#f87171' }}>{d.reason}</strong> (+{d.predicted_delay_minutes} min)
                   </div>
                   <div style={{ color: '#9ca3af', fontSize: 12 }}>
                     Order {d.order_id} · Action: {d.recommended_action}
+                    {d.evidence?.[0] ? ` · ${d.evidence[0]}` : ''}
                   </div>
                 </li>
               ))}

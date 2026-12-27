@@ -199,31 +199,50 @@ export async function getRiderOrders(riderId, redis = getRedis()) {
   return redis.smembers(REDIS_KEYS.riderOrders(String(riderId)));
 }
 
+async function scanKeys(pattern, redis) {
+  const keys = [];
+  let cursor = '0';
+  do {
+    const [nextCursor, batch] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
+    cursor = nextCursor;
+    if (batch.length) keys.push(...batch);
+  } while (cursor !== '0');
+  return keys;
+}
+
 /**
- * Rebuilds Redis rider-order associations from authoritative MongoDB state.
- * Safe to run periodically or after a Redis restart.
+ * Rebuilds and repairs Redis rider-order associations from authoritative MongoDB state
+ * using non-blocking SCAN (never KEYS). Repairs missing, stale, and partial sets.
  */
 export async function reconcileRiderOrderIndex(activeOrdersByRider, redis = getRedis()) {
-  // activeOrdersByRider: Map<riderId, string[]>
-  const existingKeys = await redis.keys('tomato:rider:*:orders');
+  const existingKeys = await scanKeys('tomato:rider:*:orders', redis);
   const activeRiderSet = new Set(activeOrdersByRider.keys());
   const pipe = redis.pipeline();
+  let repaired = 0;
 
   for (const key of existingKeys) {
     const m = key.match(/^tomato:rider:([^:]+):orders$/);
     if (m && !activeRiderSet.has(m[1])) {
       pipe.del(key);
+      repaired += 1;
     }
   }
 
   for (const [riderId, orderIds] of activeOrdersByRider.entries()) {
     const key = REDIS_KEYS.riderOrders(riderId);
-    pipe.del(key);
-    if (orderIds.length) {
-      pipe.sadd(key, ...orderIds);
-      pipe.expire(key, 24 * 3600);
+    const current = await redis.smembers(key);
+    const currentSet = new Set(current);
+    const expectedSet = new Set(orderIds);
+    const matches = currentSet.size === expectedSet.size && [...expectedSet].every((id) => currentSet.has(id));
+    if (!matches) {
+      pipe.del(key);
+      if (orderIds.length) {
+        pipe.sadd(key, ...orderIds);
+        pipe.expire(key, 24 * 3600);
+      }
+      repaired += 1;
     }
   }
-  await pipe.exec();
-  return activeOrdersByRider.size;
+  if (repaired > 0) await pipe.exec();
+  return repaired;
 }

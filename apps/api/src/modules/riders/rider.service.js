@@ -80,10 +80,11 @@ export const riderService = {
     }
 
     // Fan out realtime location & ETA updates for active orders assigned to this rider.
-    // MongoDB remains authoritative if Redis set is empty after a restart.
+    // MongoDB remains authoritative: if Redis set is empty or partial compared to rider.activeOrders,
+    // query MongoDB and repair the Redis set.
     const movedMeters = prevLoc ? haversineKm(prevLoc, ping) * 1000 : Infinity;
     let activeOrderIds = await getRiderOrders(riderId).catch(() => []);
-    if (!activeOrderIds.length && rider.activeOrders > 0) {
+    if (rider.activeOrders > 0 && activeOrderIds.length !== rider.activeOrders) {
       const dbOrders = await Order.find(
         { assignedRiderId: riderId, status: { $in: ['READY', 'PICKED_UP'] } },
         { _id: 1 },
@@ -100,6 +101,7 @@ export const riderService = {
         lng: ping.lng,
         heading: ping.heading ?? null,
         speed: ping.speed ?? null,
+        version: pingTs,
         pingTimestamp: new Date(pingTs).toISOString(),
       });
 
@@ -117,6 +119,7 @@ export const riderService = {
         lng: ping.lng,
         heading: ping.heading ?? null,
         speed: ping.speed ?? null,
+        version: pingTs,
         pingTimestamp: new Date(pingTs).toISOString(),
       });
     }

@@ -60,10 +60,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (min 32 chars; see .env.example)}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
-      ENABLE_EVAL_ENDPOINT: ${ENABLE_EVAL_ENDPOINT:-true}
+      ENABLE_EVAL_ENDPOINT: ${ENABLE_EVAL_ENDPOINT:-false}
       EVAL_API_KEY: ${EVAL_API_KEY:-}
-      AI_PROVIDER: ${AI_PROVIDER:-none}
-      AI_API_KEY: ${AI_API_KEY:-}
     depends_on:
       mongo-init:
         condition: service_completed_successfully

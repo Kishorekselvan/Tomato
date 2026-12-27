@@ -1,7 +1,10 @@
+import { REDIS_KEYS } from '#shared/constants/index.js';
+import { getRedis } from '../src/infrastructure/redis/client.js';
 import { Order } from '../src/modules/orders/order.model.js';
 import { senseService } from '../src/modules/analytics/sense.service.js';
 import { signWebhookPayload } from '../src/modules/payments/payment.service.js';
 import { dispatchService } from '../src/modules/dispatch/dispatch.service.js';
+import { classifyIntent, SUPPORT_INTENTS } from '../src/modules/support/intent.classifier.js';
 import { supportService } from '../src/modules/support/support.service.js';
 import { api, setupTestEnv, resetTestState, teardownTestEnv } from './setup.js';
 
@@ -9,8 +12,24 @@ beforeAll(setupTestEnv);
 beforeEach(resetTestState);
 afterAll(teardownTestEnv);
 
-describe('AI SUPPORT & TOMATO SENSE', () => {
-  test('answers customer order questions with grounded tools, validates ownership, and falls back deterministically', async () => {
+describe('TOMATO INTELLIGENCE ENGINE & TOMATO SENSE', () => {
+  test('intent classifier handles all 6 intents, variations, and typos deterministically', () => {
+    expect(classifyIntent('Where is my order?').intent).toBe(SUPPORT_INTENTS.WHERE_IS_MY_ORDER);
+    expect(classifyIntent('Track my food').intent).toBe(SUPPORT_INTENTS.WHERE_IS_MY_ORDER);
+    expect(classifyIntent('Has my delivery partner picked up my order?').intent).toBe(SUPPORT_INTENTS.WHERE_IS_MY_ORDER);
+
+    expect(classifyIntent('Why is my food delayed?').intent).toBe(SUPPORT_INTENTS.WHY_IS_MY_ORDER_LATE);
+    expect(classifyIntent('Why is my ordr late?').intent).toBe(SUPPORT_INTENTS.WHY_IS_MY_ORDER_LATE);
+
+    expect(classifyIntent('When will it reach me?').intent).toBe(SUPPORT_INTENTS.WHEN_WILL_MY_ORDER_ARRIVE);
+    expect(classifyIntent('How long will it take?').intent).toBe(SUPPORT_INTENTS.WHEN_WILL_MY_ORDER_ARRIVE);
+
+    expect(classifyIntent('What is happening with my delivery?').intent).toBe(SUPPORT_INTENTS.WHAT_IS_MY_ORDER_STATUS);
+    expect(classifyIntent('Show my order timeline').intent).toBe(SUPPORT_INTENTS.ORDER_TIMELINE);
+    expect(classifyIntent('Tell me a random joke about cats').intent).toBe(SUPPORT_INTENTS.UNKNOWN);
+  });
+
+  test('validates ownership, missing order, missing location/ETA, and answers with verified facts only', async () => {
     const evalRes = await api()
       .post('/api/eval/actors')
       .send({ riders: 1, restaurants: 1, customers: 2, near: { lat: 13.0827, lng: 80.2707 } })
@@ -19,10 +38,17 @@ describe('AI SUPPORT & TOMATO SENSE', () => {
     const restaurant = evalRes.body.restaurants[0];
     const rider = evalRes.body.riders[0];
 
+    // Missing order -> 404
+    await api()
+      .post('/api/support/ask')
+      .set('Authorization', `Bearer ${cust1.token}`)
+      .send({ question: 'Where is my order?', order_id: '64a1f0c0c0c0c0c0c0c0c0c0' })
+      .expect(404);
+
     const orderRes = await api()
       .post('/api/orders')
       .set('Authorization', `Bearer ${cust1.token}`)
-      .set('Idempotency-Key', 'ai-test-1')
+      .set('Idempotency-Key', 'intel-test-1')
       .send({
         restaurant_id: restaurant.id,
         items: [{ name: 'Biryani', price: 300, quantity: 1 }],
@@ -31,12 +57,27 @@ describe('AI SUPPORT & TOMATO SENSE', () => {
       .expect(201);
     const orderId = orderRes.body.id;
 
-    // Customer 2 cannot ask about Customer 1's order
+    // Customer 2 cannot ask about Customer 1's order -> 403
     await api()
       .post('/api/support/ask')
       .set('Authorization', `Bearer ${cust2.token}`)
       .send({ question: 'Where is my order?', order_id: orderId })
       .expect(403);
+
+    // Ask while PENDING_PAYMENT (missing rider location & missing ETA -> never fabricated!)
+    const prePay = await api()
+      .post('/api/support/ask')
+      .set('Authorization', `Bearer ${cust1.token}`)
+      .send({ question: 'Where is my order?', order_id: orderId })
+      .expect(200);
+    expect(prePay.body.success).toBe(true);
+    expect(prePay.body.intent).toBe(SUPPORT_INTENTS.WHERE_IS_MY_ORDER);
+    expect(prePay.body.tools_used).toEqual(['getOrderStatus', 'getRiderLocation', 'getOrderETA']);
+    expect(prePay.body.facts.status).toBe('PENDING_PAYMENT');
+    expect(prePay.body.facts.rider_location).toBeNull();
+    expect(prePay.body.facts.eta_minutes).toBeNull();
+    expect(prePay.body.answer).toContain('unavailable');
+    expect(prePay.body.generated_at).toBeTruthy();
 
     // Pay, accept, ready, dispatch, accept -> rider assigned
     const raw = JSON.stringify({
@@ -67,45 +108,38 @@ describe('AI SUPPORT & TOMATO SENSE', () => {
       .set('Authorization', `Bearer ${rider.token}`)
       .expect(200);
 
-    // Update rider location
     await api()
       .post(`/api/riders/${rider.id}/location`)
       .set('Authorization', `Bearer ${rider.token}`)
       .send({ lat: 13.084, lng: 80.272, speed: 22 })
       .expect(200);
 
-    // Ask "Where is my order?"
     const whereRes = await api()
       .post('/api/support/ask')
       .set('Authorization', `Bearer ${cust1.token}`)
       .send({ question: 'Where is my order?', order_id: orderId })
       .expect(200);
-    expect(whereRes.body.provider).toBe('deterministic');
-    expect(whereRes.body.tools_called).toContain('getOrderStatus');
-    expect(whereRes.body.tools_called).toContain('getRiderLocation');
-    expect(whereRes.body.data.getRiderLocation.available).toBe(true);
-    expect(whereRes.body.answer).toContain(orderId);
+    expect(whereRes.body.facts.rider_location).toBeTruthy();
+    expect(whereRes.body.facts.eta_minutes).toBeGreaterThan(0);
 
-    // Simulate restaurant prep delay for Tomato Sense
-    await Order.updateOne(
-      { _id: orderId },
-      { $set: { status: 'ACCEPTED', acceptedAt: new Date(Date.now() - 35 * 60_000), prepMinutes: 10 } },
-    );
-    const updatedOrder = await Order.findById(orderId).lean();
-    const sense = await senseService.evaluateOrder(updatedOrder);
-    expect(sense.delay_detected).toBe(true);
-    expect(sense.reason).toBe('RESTAURANT_PREPARATION_DELAY');
-
-    const lateRes = await api()
+    const timelineRes = await api()
       .post('/api/support/ask')
       .set('Authorization', `Bearer ${cust1.token}`)
-      .send({ question: 'Why is my order late?', order_id: orderId })
+      .send({ question: 'Show order timeline', order_id: orderId })
       .expect(200);
-    expect(lateRes.body.tools_called).toContain('getDelayReason');
-    expect(lateRes.body.data.getDelayReason.reason).toBe('RESTAURANT_PREPARATION_DELAY');
+    expect(timelineRes.body.intent).toBe(SUPPORT_INTENTS.ORDER_TIMELINE);
+    expect(timelineRes.body.tools_used).toContain('getOrderTimeline');
+    expect(timelineRes.body.facts.timeline_count).toBeGreaterThanOrEqual(4);
+
+    const unknownRes = await api()
+      .post('/api/support/ask')
+      .set('Authorization', `Bearer ${cust1.token}`)
+      .send({ question: 'What is the capital of France?', order_id: orderId })
+      .expect(200);
+    expect(unknownRes.body.intent).toBe(SUPPORT_INTENTS.UNKNOWN);
   });
 
-  test('executes model-driven function calling loop with mock AI provider and blocks disallowed tools', async () => {
+  test('handles tool failure gracefully without throwing or fabricating', async () => {
     const evalRes = await api()
       .post('/api/eval/actors')
       .send({ riders: 0, restaurants: 1, customers: 1, near: { lat: 13.0827, lng: 80.2707 } })
@@ -116,43 +150,172 @@ describe('AI SUPPORT & TOMATO SENSE', () => {
     const orderRes = await api()
       .post('/api/orders')
       .set('Authorization', `Bearer ${cust.token}`)
-      .set('Idempotency-Key', 'ai-fc-test-1')
+      .set('Idempotency-Key', 'intel-tool-fail')
       .send({
         restaurant_id: rest.id,
-        items: [{ name: 'Idli', price: 120, quantity: 1 }],
+        items: [{ name: 'Idli', price: 100, quantity: 1 }],
         delivery_location: { lat: 13.09, lng: 80.28 },
       })
       .expect(201);
 
-    let turn = 0;
-    const mockModelTurn = async ({ contents }) => {
-      turn += 1;
-      if (turn === 1) {
-        return [{ functionCall: { name: 'getOrderStatus', args: {} } }, { functionCall: { name: 'getOrderETA', args: {} } }];
-      }
-      // Verify tool outputs were returned to the model in turn 2
-      const lastMsg = contents[contents.length - 1];
-      const fnNames = lastMsg.parts.map((p) => p.functionResponse.name);
-      expect(fnNames).toEqual(['getOrderStatus', 'getOrderETA']);
-      return [{ text: `Verified order ${orderRes.body.id} is PENDING_PAYMENT.` }];
+    // Temporarily force senseService.getOrderDelay to throw
+    const orig = senseService.getOrderDelay;
+    senseService.getOrderDelay = async () => {
+      throw new Error('Simulated telemetry timeout');
     };
+    try {
+      const res = await supportService.ask(
+        { id: cust.id, role: 'CUSTOMER' },
+        { question: 'Why is my order late?', order_id: orderRes.body.id },
+      );
+      expect(res.success).toBe(true);
+      expect(res.facts.tool_failures).toContain('getDelayReason');
+      expect(res.answer).toContain('Delay analysis is temporarily unavailable');
+    } finally {
+      senseService.getOrderDelay = orig;
+    }
+  });
 
-    const res = await supportService.ask(
-      { id: cust.id, role: 'CUSTOMER' },
-      { question: 'Where is my order?', order_id: orderRes.body.id },
-      { modelTurnFn: mockModelTurn },
-    );
-    expect(res.provider).toBe('custom');
-    expect(res.tools_called).toEqual(['getOrderStatus', 'getOrderETA']);
-    expect(res.answer).toContain(orderRes.body.id);
+  test('Tomato Sense classifies all 7 delay categories with evidence and no fabricated confidence', async () => {
+    const evalRes = await api()
+      .post('/api/eval/actors')
+      .send({ riders: 1, restaurants: 1, customers: 1, near: { lat: 13.0827, lng: 80.2707 } })
+      .expect(201);
+    const custId = evalRes.body.customers[0].id;
+    const restId = evalRes.body.restaurants[0].id;
+    const riderId = evalRes.body.riders[0].id;
+    const redis = getRedis();
 
-    // Disallowed tool requested by model triggers deterministic fallback
-    const badModelTurn = async () => [{ functionCall: { name: 'dropDatabase', args: {} } }];
-    const fallbackRes = await supportService.ask(
-      { id: cust.id, role: 'CUSTOMER' },
-      { question: 'Where is my order?', order_id: orderRes.body.id },
-      { modelTurnFn: badModelTurn },
+    // 1. RESTAURANT_PREPARATION_DELAY
+    const [o1] = await Order.insertMany([
+      {
+        customerId: custId,
+        restaurantId: restId,
+        items: [{ name: 'Dosa', price: 100, quantity: 1 }],
+        total: 100,
+        status: 'ACCEPTED',
+        acceptedAt: new Date(Date.now() - 30 * 60_000),
+        prepMinutes: 10,
+        pickupLocation: { lat: 13.0827, lng: 80.2707 },
+        deliveryLocation: { lat: 13.09, lng: 80.28 },
+      },
+    ]);
+    const d1 = await senseService.evaluateOrder(o1);
+    expect(d1.delay_detected).toBe(true);
+    expect(d1.reason).toBe('RESTAURANT_PREPARATION_DELAY');
+    expect(Array.isArray(d1.evidence)).toBe(true);
+    expect(d1.confidence).toBeUndefined();
+
+    // 2. DISPATCH_DELAY
+    const [o2] = await Order.insertMany([
+      {
+        customerId: custId,
+        restaurantId: restId,
+        items: [{ name: 'Dosa', price: 100, quantity: 1 }],
+        total: 100,
+        status: 'READY',
+        readyAt: new Date(Date.now() - 10 * 60_000),
+        assignedRiderId: null,
+        pickupLocation: { lat: 13.0827, lng: 80.2707 },
+        deliveryLocation: { lat: 13.09, lng: 80.28 },
+      },
+    ]);
+    const d2 = await senseService.evaluateOrder(o2);
+    expect(d2.delay_detected).toBe(true);
+    expect(d2.reason).toBe('DISPATCH_DELAY');
+
+    // 3. RIDER_STATIONARY
+    const now = Date.now();
+    await redis.zadd(REDIS_KEYS.RIDER_PRESENCE, now, riderId);
+    await redis.del(REDIS_KEYS.riderTrail(riderId));
+    await redis.lpush(
+      REDIS_KEYS.riderTrail(riderId),
+      JSON.stringify({ lat: 13.083, lng: 80.271, ts: Math.round(now - 2.6 * 60_000), speed: 0 }),
+      JSON.stringify({ lat: 13.08301, lng: 80.27101, ts: now - 1000, speed: 0 }),
     );
-    expect(fallbackRes.provider).toBe('deterministic');
+    const [o3] = await Order.insertMany([
+      {
+        customerId: custId,
+        restaurantId: restId,
+        items: [{ name: 'Dosa', price: 100, quantity: 1 }],
+        total: 100,
+        status: 'PICKED_UP',
+        assignedRiderId: riderId,
+        pickupLocation: { lat: 13.0827, lng: 80.2707 },
+        deliveryLocation: { lat: 13.09, lng: 80.28 },
+      },
+    ]);
+    const d3 = await senseService.evaluateOrder(o3);
+    expect(d3.delay_detected).toBe(true);
+    expect(d3.reason).toBe('RIDER_STATIONARY');
+
+    // 4. TRAFFIC_DELAY
+    await redis.del(REDIS_KEYS.riderTrail(riderId));
+    await redis.hset(REDIS_KEYS.riderLocation(riderId), {
+      lat: '13.085',
+      lng: '80.273',
+      speed: '4',
+      ts: String(now),
+      receivedAt: String(now),
+    });
+    const [o4] = await Order.insertMany([
+      {
+        customerId: custId,
+        restaurantId: restId,
+        items: [{ name: 'Dosa', price: 100, quantity: 1 }],
+        total: 100,
+        status: 'PICKED_UP',
+        assignedRiderId: riderId,
+        promisedDeliveryAt: new Date(now + 5 * 60_000),
+        eta: { minutes: 20, driftMinutes: 4 },
+        pickupLocation: { lat: 13.0827, lng: 80.2707 },
+        deliveryLocation: { lat: 13.09, lng: 80.28 },
+      },
+    ]);
+    const d4 = await senseService.evaluateOrder(o4);
+    expect(d4.delay_detected).toBe(true);
+    expect(d4.reason).toBe('TRAFFIC_DELAY');
+
+    // 5. RIDER_DISCONNECTED
+    await redis.zadd(REDIS_KEYS.RIDER_PRESENCE, now - 180_000, riderId);
+    const d5 = await senseService.evaluateOrder(o4);
+    expect(d5.delay_detected).toBe(true);
+    expect(d5.reason).toBe('RIDER_DISCONNECTED');
+
+    // 6. LONG_DISTANCE
+    const [o6] = await Order.insertMany([
+      {
+        customerId: custId,
+        restaurantId: restId,
+        items: [{ name: 'Dosa', price: 100, quantity: 1 }],
+        total: 100,
+        status: 'PLACED',
+        promisedDeliveryAt: new Date(now + 15 * 60_000),
+        eta: { minutes: 35, driftMinutes: 0 },
+        pickupLocation: { lat: 13.0827, lng: 80.2707 },
+        deliveryLocation: { lat: 13.2, lng: 80.38 }, // ~17.5 km straight-line
+      },
+    ]);
+    const d6 = await senseService.evaluateOrder(o6);
+    expect(d6.delay_detected).toBe(true);
+    expect(d6.reason).toBe('LONG_DISTANCE');
+
+    // 7. UNKNOWN (SLA overrun without specific telemetry trigger, and on-time order)
+    const [o7] = await Order.insertMany([
+      {
+        customerId: custId,
+        restaurantId: restId,
+        items: [{ name: 'Dosa', price: 100, quantity: 1 }],
+        total: 100,
+        status: 'PLACED',
+        promisedDeliveryAt: new Date(now + 10 * 60_000),
+        eta: { minutes: 25, driftMinutes: 0 },
+        pickupLocation: { lat: 13.0827, lng: 80.2707 },
+        deliveryLocation: { lat: 13.09, lng: 80.28 },
+      },
+    ]);
+    const d7 = await senseService.evaluateOrder(o7);
+    expect(d7.delay_detected).toBe(true);
+    expect(d7.reason).toBe('UNKNOWN');
   });
 });

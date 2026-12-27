@@ -25,20 +25,10 @@ import { DelayAlert } from './delayAlert.model.js';
 let scanInProgress = false;
 
 /**
- * Computes a deterministic, evidence-backed heuristic score (0..1) from the number
- * and strength of corroborating telemetry signals. This is a rule-based heuristic,
- * not a calibrated ML probability.
- */
-function scoreFromSignals(signals) {
-  if (!signals.length) return 0.2;
-  const totalWeight = signals.reduce((s, sig) => s + sig.weight, 0);
-  return +Math.min(0.98, Math.max(0.35, 0.4 + totalWeight)).toFixed(2);
-}
-
-/**
- * TOMATO SENSE: Predictive Delivery Intelligence
- * Evaluates active orders using deterministic rules and real telemetry (ETA, ETA drift,
- * SLA, prep duration, dispatch wait time, rider presence, and GPS trail movement).
+ * TOMATO SENSE: Deterministic Predictive Delivery Intelligence
+ * Evaluates active orders using configurable rules and real telemetry
+ * (restaurant prep duration, dispatch wait, rider presence, GPS trail movement,
+ * ETA drift, and promised delivery SLA) — without fabricated confidence scores.
  */
 export const senseService = {
   async evaluateOrder(order) {
@@ -53,10 +43,9 @@ export const senseService = {
     let reason = DELAY_REASONS.UNKNOWN;
     let predictedDelayMinutes = Math.max(0, slaOverrunMin);
     let recommendedAction = RECOMMENDED_ACTIONS.NONE;
-    const signals = [];
-    const explanations = [];
+    const evidence = [];
 
-    const evidence = {
+    const metrics = {
       orderStatus: order.status,
       etaMinutes: etaMin,
       etaDriftMinutes: etaDriftMin,
@@ -66,41 +55,38 @@ export const senseService = {
     };
 
     if (slaOverrunMin >= env.DELAY_THRESHOLD_MIN) {
-      signals.push({ name: 'SLA_OVERRUN', weight: 0.25, value: slaOverrunMin });
-      explanations.push(`ETA exceeds promised delivery by ${slaOverrunMin} min`);
+      evidence.push(`Current ETA exceeds the promised delivery time by ${slaOverrunMin} minute(s)`);
     }
     if (etaDriftMin >= 3) {
-      signals.push({ name: 'ETA_DRIFT', weight: 0.15, value: etaDriftMin });
-      explanations.push(`ETA increased by +${etaDriftMin} min`);
+      evidence.push(`Estimated arrival drifted upward by +${etaDriftMin} minute(s)`);
     }
 
     // 1. Restaurant preparation delay
     if (order.status === ORDER_STATUS.ACCEPTED && order.acceptedAt) {
       const prepElapsedMin = (now - new Date(order.acceptedAt).getTime()) / 60_000;
       const expectedPrepMin = order.prepMinutes || 15;
-      evidence.prepElapsedMin = +prepElapsedMin.toFixed(1);
-      evidence.expectedPrepMin = expectedPrepMin;
+      metrics.prepElapsedMin = +prepElapsedMin.toFixed(1);
+      metrics.expectedPrepMin = expectedPrepMin;
       if (prepElapsedMin > expectedPrepMin + env.DELAY_THRESHOLD_MIN) {
         const overrun = Math.round(prepElapsedMin - expectedPrepMin);
         reason = DELAY_REASONS.RESTAURANT_PREPARATION_DELAY;
         predictedDelayMinutes = Math.max(predictedDelayMinutes, overrun);
         recommendedAction = RECOMMENDED_ACTIONS.NOTIFY_RESTAURANT;
-        signals.push({ name: 'PREP_OVERRUN', weight: Math.min(0.45, 0.2 + overrun / 40), value: overrun });
-        explanations.push(
-          `Restaurant preparation elapsed ${evidence.prepElapsedMin} min vs expected ${expectedPrepMin} min`,
+        evidence.push(
+          `Restaurant preparation elapsed ${metrics.prepElapsedMin} min vs expected ${expectedPrepMin} min`,
         );
       }
     }
 
-    // 2. Dispatch wait delay (READY without assigned rider)
+    // 2. Dispatch delay (READY without an assigned rider)
     if (order.status === ORDER_STATUS.READY && !order.assignedRiderId && order.readyAt) {
       const waitMin = (now - new Date(order.readyAt).getTime()) / 60_000;
-      evidence.dispatchWaitMin = +waitMin.toFixed(1);
-      if (waitMin >= env.DELAY_THRESHOLD_MIN) {
+      metrics.dispatchWaitMin = +waitMin.toFixed(1);
+      if (waitMin >= env.DISPATCH_DELAY_THRESHOLD_MIN) {
+        reason = DELAY_REASONS.DISPATCH_DELAY;
         predictedDelayMinutes = Math.max(predictedDelayMinutes, Math.round(waitMin));
         recommendedAction = RECOMMENDED_ACTIONS.ALERT_OPERATIONS;
-        signals.push({ name: 'DISPATCH_WAIT', weight: 0.3, value: evidence.dispatchWaitMin });
-        explanations.push(`Order has waited ${evidence.dispatchWaitMin} min for rider assignment`);
+        evidence.push(`Order has waited ${metrics.dispatchWaitMin} min for rider assignment`);
       }
     }
 
@@ -114,15 +100,14 @@ export const senseService = {
       ]);
       const lastSeen = lastSeenMap.get(riderId) ?? null;
       const online = isOnline(lastSeen, now);
-      evidence.riderOnline = online;
-      evidence.riderLastSeenSecAgo = lastSeen ? Math.round((now - lastSeen) / 1000) : null;
+      metrics.riderOnline = online;
+      metrics.riderLastSeenSecAgo = lastSeen ? Math.round((now - lastSeen) / 1000) : null;
 
       if (!online) {
         reason = DELAY_REASONS.RIDER_DISCONNECTED;
         predictedDelayMinutes = Math.max(predictedDelayMinutes, 10);
         recommendedAction = RECOMMENDED_ACTIONS.ALERT_OPERATIONS;
-        signals.push({ name: 'RIDER_OFFLINE', weight: 0.45, value: evidence.riderLastSeenSecAgo });
-        explanations.push(`Assigned rider has not pinged for ${evidence.riderLastSeenSecAgo ?? '60+'}s`);
+        evidence.push(`Assigned rider has been offline for ${metrics.riderLastSeenSecAgo ?? '60+'} seconds`);
       } else if (trail.length >= 2) {
         const cutoff = now - env.STATIONARY_THRESHOLD_MIN * 60_000;
         const recentPings = trail.filter((p) => p.ts >= cutoff);
@@ -130,16 +115,15 @@ export const senseService = {
           const anchor = recentPings[0];
           const maxDriftM = Math.max(...recentPings.map((p) => haversineKm(anchor, p) * 1000));
           const spanMin = (recentPings[0].ts - recentPings[recentPings.length - 1].ts) / 60_000;
-          evidence.maxDriftMeters = +maxDriftM.toFixed(1);
-          evidence.stationarySpanMin = +spanMin.toFixed(1);
+          metrics.maxDriftMeters = +maxDriftM.toFixed(1);
+          metrics.stationarySpanMin = +spanMin.toFixed(1);
 
           if (maxDriftM <= env.STATIONARY_RADIUS_M && spanMin >= env.STATIONARY_THRESHOLD_MIN * 0.8) {
             reason = DELAY_REASONS.RIDER_STATIONARY;
             predictedDelayMinutes = Math.max(predictedDelayMinutes, Math.round(spanMin) + 5);
             recommendedAction = RECOMMENDED_ACTIONS.ALERT_OPERATIONS;
-            signals.push({ name: 'RIDER_STATIONARY', weight: 0.4, value: evidence.stationarySpanMin });
-            explanations.push(
-              `Rider moved <= ${evidence.maxDriftMeters}m over ${evidence.stationarySpanMin} min`,
+            evidence.push(
+              `Rider has not moved significantly (${metrics.maxDriftMeters}m over ${metrics.stationarySpanMin} min)`,
             );
           }
         }
@@ -150,44 +134,41 @@ export const senseService = {
         loc &&
         typeof loc.speed === 'number' &&
         loc.speed > 0 &&
-        loc.speed < 8 &&
+        loc.speed < env.TRAFFIC_SPEED_THRESHOLD_KMPH &&
         (slaOverrunMin >= env.DELAY_THRESHOLD_MIN || etaDriftMin >= 3)
       ) {
         reason = DELAY_REASONS.TRAFFIC_DELAY;
         recommendedAction = RECOMMENDED_ACTIONS.NOTIFY_CUSTOMER;
-        signals.push({ name: 'LOW_SPEED', weight: 0.3, value: loc.speed });
-        explanations.push(`Rider speed is low (${loc.speed} km/h) with SLA/ETA pressure`);
+        evidence.push(`Rider speed is ${loc.speed} km/h (below ${env.TRAFFIC_SPEED_THRESHOLD_KMPH} km/h traffic threshold)`);
       }
     }
 
     // 4. Long distance check
     if (reason === DELAY_REASONS.UNKNOWN && order.pickupLocation && order.deliveryLocation) {
       const straightKm = haversineKm(order.pickupLocation, order.deliveryLocation);
-      evidence.straightDistanceKm = +straightKm.toFixed(2);
+      metrics.straightDistanceKm = +straightKm.toFixed(2);
       if (straightKm >= env.LONG_DISTANCE_KM && slaOverrunMin >= env.DELAY_THRESHOLD_MIN) {
         reason = DELAY_REASONS.LONG_DISTANCE;
         recommendedAction = RECOMMENDED_ACTIONS.NOTIFY_CUSTOMER;
-        signals.push({ name: 'LONG_DISTANCE', weight: 0.25, value: evidence.straightDistanceKm });
-        explanations.push(`Long straight-line delivery distance (${evidence.straightDistanceKm} km)`);
+        evidence.push(`Long delivery distance (${metrics.straightDistanceKm} km straight-line)`);
       }
     }
 
     const delayDetected = predictedDelayMinutes >= env.DELAY_THRESHOLD_MIN || reason !== DELAY_REASONS.UNKNOWN;
-    const confidence = delayDetected ? scoreFromSignals(signals) : 0.9;
-    evidence.signals = signals;
-    evidence.explanation = explanations.length
-      ? explanations.join('; ')
-      : 'Order progress and telemetry are within expected SLA bounds.';
+    if (delayDetected && recommendedAction === RECOMMENDED_ACTIONS.NONE) {
+      recommendedAction = RECOMMENDED_ACTIONS.ALERT_OPERATIONS;
+    }
+    if (delayDetected && evidence.length === 0) {
+      evidence.push('Order progress is behind expected delivery schedule');
+    }
 
     const payload = {
       order_id: String(order._id),
       delay_detected: delayDetected,
       predicted_delay_minutes: delayDetected ? Math.max(env.DELAY_THRESHOLD_MIN, predictedDelayMinutes) : 0,
       reason: delayDetected ? reason : DELAY_REASONS.UNKNOWN,
-      confidence,
-      recommended_action: delayDetected ? recommendedAction : RECOMMENDED_ACTIONS.NONE,
-      explanation: evidence.explanation,
       evidence,
+      recommended_action: delayDetected ? recommendedAction : RECOMMENDED_ACTIONS.NONE,
     };
 
     const prev = await DelayAlert.findOne({ orderId: order._id }).lean();
@@ -198,9 +179,9 @@ export const senseService = {
           delayDetected: payload.delay_detected,
           predictedDelayMinutes: payload.predicted_delay_minutes,
           reason: payload.reason,
-          confidence: payload.confidence,
           recommendedAction: payload.recommended_action,
           evidence: payload.evidence,
+          metrics,
           evaluatedAt: new Date(now),
         },
       },
@@ -249,10 +230,8 @@ export const senseService = {
         delay_detected: existing.delayDetected,
         predicted_delay_minutes: existing.predictedDelayMinutes,
         reason: existing.reason,
-        confidence: existing.confidence,
+        evidence: Array.isArray(existing.evidence) ? existing.evidence : [],
         recommended_action: existing.recommendedAction,
-        explanation: existing.evidence?.explanation ?? null,
-        evidence: existing.evidence,
         evaluated_at: existing.evaluatedAt,
       };
     }
@@ -361,9 +340,8 @@ export const senseService = {
         order_id: String(d.orderId),
         predicted_delay_minutes: d.predictedDelayMinutes,
         reason: d.reason,
-        confidence: d.confidence,
+        evidence: Array.isArray(d.evidence) ? d.evidence : [],
         recommended_action: d.recommendedAction,
-        explanation: d.evidence?.explanation ?? null,
         evaluated_at: d.evaluatedAt,
       })),
       dispatch_decisions: recentOffers.map((o) => ({

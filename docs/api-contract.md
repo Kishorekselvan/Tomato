@@ -41,8 +41,8 @@ All errors follow:
 - `POST /api/riders/:id/offers/:offerId/accept` — Atomic offer acceptance (409 if expired)
 - `POST /api/riders/:id/offers/:offerId/reject` — Reject offer & release capacity
 
-## AI Support & Tomato Sense
-- `POST /api/support/ask` — Grounded customer support (`{ question, order_id }`)
+## Tomato Intelligence Engine & Tomato Sense
+- `POST /api/support/ask` — Deterministic tool-driven customer support (`{ question, order_id }`) returning `{ success, intent, answer, order_id, facts, tools_used, generated_at }`
 - `GET /api/analytics/overview` — Operations dashboard overview (`ADMIN`)
 - `GET /api/analytics/orders/:id/delay` — Tomato Sense delay report (`ADMIN`)
 - `POST /api/analytics/delays/scan` — Trigger active order delay scan (`ADMIN`)

@@ -193,7 +193,13 @@ export const dispatchService = {
     if (retries > env.DISPATCH_MAX_RETRIES) {
       const outbox = await runInTransaction(async (session) => {
         const res = await Order.updateOne(
-          { _id: order._id, status: ORDER_STATUS.READY, assignedRiderId: null, 'dispatch.escalated': false },
+          {
+            _id: order._id,
+            status: ORDER_STATUS.READY,
+            assignedRiderId: null,
+            activeOfferId: null,
+            'dispatch.escalated': false,
+          },
           { $set: { 'dispatch.escalated': true } },
           { session },
         );
@@ -223,7 +229,16 @@ export const dispatchService = {
         $set: { 'dispatch.lastAttemptAt': new Date() },
       };
       if (resetTried) update.$set.triedRiderIds = [];
-      await Order.updateOne({ _id: order._id, status: ORDER_STATUS.READY, assignedRiderId: null }, update, { session });
+      // Conditional guard: only increment retries and enqueue if order is still READY,
+      // unassigned, and has no active offer.
+      const res = await Order.updateOne(
+        { _id: order._id, status: ORDER_STATUS.READY, assignedRiderId: null, activeOfferId: null },
+        update,
+        { session },
+      );
+      if (res.modifiedCount !== 1) {
+        return null;
+      }
       return recordOutbox(session, {
         type: OUTBOX_EVENTS.DISPATCH_REQUESTED,
         aggregateType: 'Order',
@@ -232,6 +247,9 @@ export const dispatchService = {
       });
     });
 
+    if (!outbox) {
+      return { status: 'RETRY_SKIPPED_NOT_DISPATCHABLE' };
+    }
     publishSoon(outbox);
     return { status: 'RETRY_SCHEDULED', delayMs, retries };
   },

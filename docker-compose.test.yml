@@ -33,3 +33,22 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  test-runner:
+    image: node:22-bookworm-slim
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      NODE_ENV: test
+      MONGO_URI: mongodb://mongo-test:27017/tomato_live_test?replicaSet=rs0
+      REDIS_URL: redis://redis-test:6379
+      JWT_SECRET: test-jwt-secret-key-at-least-32-chars
+      WEBHOOK_SECRET: whsec_aiopen_r2_test
+      ENABLE_EVAL_ENDPOINT: "true"
+    depends_on:
+      mongo-test-init:
+        condition: service_completed_successfully
+      redis-test:
+        condition: service_healthy
+    command: ["npm", "test"]

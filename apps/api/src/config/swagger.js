@@ -303,13 +303,13 @@ export const openApiSpec = {
     },
     '/api/support/ask': {
       post: {
-        summary: 'AI-powered customer support with model-driven tool calling (Roles: CUSTOMER owner, ADMIN)',
+        summary: 'Tomato Intelligence Engine customer support (Roles: CUSTOMER owner, ADMIN)',
         security: [{ bearerAuth: [] }],
         requestBody: {
           required: true,
           content: { 'application/json': { schema: { $ref: '#/components/schemas/SupportAskRequest' } } },
         },
-        responses: { 200: { description: 'Grounded support response' }, 401: errorResponse, 403: errorResponse },
+        responses: { 200: { description: 'Deterministic tool-grounded support response' }, 401: errorResponse, 403: errorResponse },
       },
     },
     '/api/analytics/overview': {

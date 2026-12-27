@@ -14,38 +14,8 @@ export const TOOL_ALLOWLIST = Object.freeze([
   'getDelayReason',
 ]);
 
-export const TOOL_DECLARATIONS = [
-  {
-    name: 'getOrderStatus',
-    description: 'Retrieves the current status, total amount, and assigned rider ID for the customer order.',
-    parameters: { type: 'OBJECT', properties: {}, required: [] },
-  },
-  {
-    name: 'getRiderLocation',
-    description: 'Retrieves the latest verified GPS coordinates and speed of the rider assigned to the order.',
-    parameters: { type: 'OBJECT', properties: {}, required: [] },
-  },
-  {
-    name: 'getOrderETA',
-    description: 'Retrieves the current estimated time of arrival (in minutes), delivery phase, and distance.',
-    parameters: { type: 'OBJECT', properties: {}, required: [] },
-  },
-  {
-    name: 'getOrderTimeline',
-    description: 'Retrieves the chronological audit trail of status transitions and dispatch events for the order.',
-    parameters: { type: 'OBJECT', properties: {}, required: [] },
-  },
-  {
-    name: 'getDelayReason',
-    description: 'Retrieves Tomato Sense predictive delay analysis, including delay status, reason, and evidence.',
-    parameters: { type: 'OBJECT', properties: {}, required: [] },
-  },
-];
-
 /**
  * Verifies that `actor` is allowed to read `orderId` before executing any support tool.
- * Bound to the authenticated request's (actor, orderId) so prompt injection cannot pivot
- * to another customer's order.
  */
 async function loadAuthorizedOrder(actor, orderId) {
   const order = await orderRepository.findById(orderId);
@@ -67,6 +37,7 @@ export function createSupportTools(actor, orderId) {
     async getOrderStatus() {
       const o = await ensureOrder();
       return {
+        available: true,
         order_id: String(o._id),
         status: o.status,
         total: o.total,
@@ -113,13 +84,14 @@ export function createSupportTools(actor, orderId) {
     async getOrderTimeline() {
       const o = await ensureOrder();
       const events = await orderRepository.getTimeline(o._id);
-      return { events: events.map(presentOrderEvent) };
+      return { available: true, events: events.map(presentOrderEvent) };
     },
 
     async getDelayReason() {
       const o = await ensureOrder();
       const delay = await senseService.getOrderDelay(o._id);
-      return delay || { delay_detected: false, reason: 'UNKNOWN' };
+      if (!delay) return { available: false, reason: 'DELAY_DATA_UNAVAILABLE' };
+      return { available: true, ...delay };
     },
   };
 }

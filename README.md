@@ -1,6 +1,6 @@
 # Tomato Live
 
-Production-style food delivery dispatch, rider assignment, live tracking, **Tomato Sense** delay intelligence, and AI customer support backend — built as a modular monolith with Node.js (ESM), Express, MongoDB Replica Set ACID transactions, Redis GEO/PubSub, BullMQ workers, Socket.IO, and an optional React + Vite operations dashboard.
+Production-style food delivery dispatch, rider assignment, live tracking, **Tomato Sense** delay intelligence, and **Tomato Intelligence Engine** customer support backend — built as a modular monolith with Node.js (ESM), Express, MongoDB Replica Set ACID transactions, Redis GEO/PubSub, BullMQ workers, Socket.IO, and an optional React + Vite operations dashboard.
 
 ## Features
 - **JWT Auth & RBAC**: `CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN` roles with bcrypt hashing, ownership enforcement, and Zod validation.
@@ -11,7 +11,7 @@ Production-style food delivery dispatch, rider assignment, live tracking, **Toma
 - **Redis GEO & Presence**: `GEOADD` / `GEOSEARCH` for nearest-rider lookup, 60-second online presence detection, and periodic MongoDB location snapshots.
 - **Live Tracking & ETA**: Authenticated Socket.IO rooms (`order:<orderId>`) with `@socket.io/redis-adapter`, SSE stream (`GET /api/orders/:id/track`), and smoothed Haversine-detour ETA.
 - **Tomato Sense**: Deterministic SLA delay detection (`RESTAURANT_PREPARATION_DELAY`, `RIDER_STATIONARY`, `TRAFFIC_DELAY`, `LONG_DISTANCE`, `RIDER_DISCONNECTED`) and explainable dispatch decisions.
-- **AI Customer Support**: Grounded tool calling (`getOrderStatus`, `getRiderLocation`, `getOrderETA`, `getOrderTimeline`, `getDelayReason`) with Gemini support and automatic deterministic fallback.
+- **Tomato Intelligence Engine (Customer Support)**: Deterministic, tool-driven support engine (`POST /api/support/ask`) with intent classification (`WHERE_IS_MY_ORDER`, `WHY_IS_MY_ORDER_LATE`, `WHEN_WILL_MY_ORDER_ARRIVE`, `WHAT_IS_MY_ORDER_STATUS`, `ORDER_TIMELINE`, `UNKNOWN`), ownership-verified tools (`getOrderStatus`, `getRiderLocation`, `getOrderETA`, `getOrderTimeline`, `getDelayReason`), fact validation, and grounded response generation — with **zero external LLM or AI API dependencies**.
 
 ## Tech Stack
 Node.js 22 (ESM) · Express · MongoDB 8 (Replica Set) + Mongoose · Redis + ioredis · BullMQ · Socket.IO + Redis Adapter · Zod · Swagger/OpenAPI · Jest + Supertest · React + Vite · Docker & Docker Compose.

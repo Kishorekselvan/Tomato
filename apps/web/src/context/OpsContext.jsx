@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { fetchOpsOverview } from '../services/api.js';
 import { useOpsSocket } from '../hooks/useOpsSocket.js';
 
@@ -9,6 +9,7 @@ export function OpsProvider({ children }) {
   const [overview, setOverview] = useState(null);
   const [eventsLog, setEventsLog] = useState([]);
   const [error, setError] = useState(null);
+  const latestLocVersionRef = useRef(new Map());
 
   const saveToken = (t) => {
     setToken(t);
@@ -29,6 +30,11 @@ export function OpsProvider({ children }) {
 
   const onSocketEvent = useCallback(
     (type, payload) => {
+      if (type === 'rider.location.updated' && payload.riderId && typeof payload.version === 'number') {
+        const prevVer = latestLocVersionRef.current.get(payload.riderId);
+        if (prevVer !== undefined && payload.version <= prevVer) return;
+        latestLocVersionRef.current.set(payload.riderId, payload.version);
+      }
       setEventsLog((prev) => [{ type, payload, at: new Date().toLocaleTimeString() }, ...prev].slice(0, 40));
       if (type !== 'rider.location.updated') {
         refresh();

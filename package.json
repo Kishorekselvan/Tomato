@@ -20,7 +20,10 @@
     "simulate": "node scripts/simulate-deliveries.js",
     "benchmark": "node scripts/benchmark.js",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit",
-    "test:race": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit apps/api/tests/race.test.js",
+    "test:race": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit apps/api/tests/race.test.js apps/api/tests/concurrency apps/api/tests/reliability",
+    "test:infra:up": "docker compose -f docker-compose.test.yml up -d mongo-test mongo-test-init redis-test",
+    "test:infra:down": "docker compose -f docker-compose.test.yml down -v",
+    "test:docker": "docker compose -f docker-compose.test.yml run --rm test-runner",
     "web:install": "npm --prefix apps/web install",
     "web:dev": "npm --prefix apps/web run dev",
     "web:build": "npm --prefix apps/web run build"

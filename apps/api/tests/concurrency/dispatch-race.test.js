@@ -83,4 +83,30 @@ describe('CONCURRENCY: DISPATCH & ACCEPTANCE RACES', () => {
     expect(r.activeOrders).toBe(1);
     expect(r.reservedSlots).toBe(0);
   });
+
+  test('scheduleRetry skips enqueuing and counter increments when order is assigned, has active offer, or is non-READY', async () => {
+    const evalRes = await api()
+      .post('/api/eval/actors')
+      .send({ riders: 1, restaurants: 1, customers: 1, near: { lat: 13.0827, lng: 80.2707 }, rider_capacity: 2 })
+      .expect(201);
+    const rider = evalRes.body.riders[0];
+    const [order] = await Order.insertMany([
+      {
+        customerId: evalRes.body.customers[0].id,
+        restaurantId: evalRes.body.restaurants[0].id,
+        items: [{ name: 'Meal', price: 200, quantity: 1 }],
+        total: 200,
+        status: 'READY',
+        assignedRiderId: rider.id, // already assigned!
+        pickupLocation: { lat: 13.0827, lng: 80.2707 },
+        deliveryLocation: { lat: 13.095, lng: 80.285 },
+        readyAt: new Date(),
+      },
+    ]);
+
+    const res = await dispatchService.scheduleRetry(order, 1, false);
+    expect(res.status).toBe('RETRY_SKIPPED_NOT_DISPATCHABLE');
+    const unchanged = await Order.findById(order._id).lean();
+    expect(unchanged.dispatch?.retries || 0).toBe(0);
+  });
 });

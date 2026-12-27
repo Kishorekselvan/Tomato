@@ -68,16 +68,37 @@ describe('LIVE TRACKING (SOCKET.IO)', () => {
       expect(authAck.ok).toBe(true);
       expect(authAck.snapshot.order.id).toBe(orderId);
 
-      // Receives realtime location event
-      const locPromise = new Promise((resolve) => s1.once(SOCKET_EVENTS.RIDER_LOCATION_UPDATED, resolve));
+      // Receives newer realtime location event (version=2000), drops stale (version=1000) and duplicate (version=2000)
+      const received = [];
+      s1.on(SOCKET_EVENTS.RIDER_LOCATION_UPDATED, (ev) => received.push(ev));
+
       await publishRealtime(ROOMS.order(orderId), SOCKET_EVENTS.RIDER_LOCATION_UPDATED, {
         orderId,
+        riderId: 'r1',
         lat: 13.085,
         lng: 80.275,
+        version: 2000,
       });
-      const locEvent = await locPromise;
-      expect(locEvent.lat).toBe(13.085);
-      expect(locEvent.eventId).toBeTruthy();
+      await publishRealtime(ROOMS.order(orderId), SOCKET_EVENTS.RIDER_LOCATION_UPDATED, {
+        orderId,
+        riderId: 'r1',
+        lat: 13.081,
+        lng: 80.271,
+        version: 1000, // stale: must be dropped by gateway
+      });
+      await publishRealtime(ROOMS.order(orderId), SOCKET_EVENTS.RIDER_LOCATION_UPDATED, {
+        orderId,
+        riderId: 'r1',
+        lat: 13.085,
+        lng: 80.275,
+        version: 2000, // equal: must be dropped by gateway
+      });
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(received).toHaveLength(1);
+      expect(received[0].lat).toBe(13.085);
+      expect(received[0].version).toBe(2000);
+      expect(received[0].eventId).toBeTruthy();
 
       // Reconnection / resync
       s1.disconnect();
