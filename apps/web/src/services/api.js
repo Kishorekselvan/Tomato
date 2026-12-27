@@ -1,7 +1,9 @@
-const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+export const API_URL = (
+  import.meta.env.VITE_API_URL || 'http://localhost:5000'
+).replace(/\/+$/, '');
 
 export function getApiBaseUrl() {
-  return API_BASE;
+  return API_URL;
 }
 
 export class ApiError extends Error {
@@ -14,7 +16,7 @@ export class ApiError extends Error {
 }
 
 async function requestJson(path, { method = 'GET', token, body } = {}) {
-  const url = `${API_BASE}${path}`;
+  const url = `${API_URL}${path}`;
   let res;
   try {
     res = await fetch(url, {
@@ -64,7 +66,7 @@ async function requestJson(path, { method = 'GET', token, body } = {}) {
       });
     }
     if (res.status === 404) {
-      throw new ApiError(`API endpoint not found (HTTP 404). Verify VITE_API_URL points to your Railway API.`, {
+      throw new ApiError(`API endpoint not found (HTTP 404). Verify VITE_API_URL points to your backend API.`, {
         status: 404,
         code: 'NOT_FOUND',
       });

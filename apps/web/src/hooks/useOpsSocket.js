@@ -1,14 +1,13 @@
 import { useEffect, useState } from 'react';
 import { io } from 'socket.io-client';
-
-const SOCKET_URL = (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/+$/, '');
+import { API_URL } from '../services/api.js';
 
 export function useOpsSocket(token, onEvent) {
   const [connected, setConnected] = useState(false);
 
   useEffect(() => {
     if (!token) return undefined;
-    const socket = io(SOCKET_URL, { auth: { token }, transports: ['websocket', 'polling'] });
+    const socket = io(API_URL, { auth: { token }, transports: ['websocket', 'polling'] });
 
     socket.on('connect', () => setConnected(true));
     socket.on('disconnect', () => setConnected(false));
