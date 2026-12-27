@@ -11,4 +11,5 @@ export const analyticsRoutes = Router();
 analyticsRoutes.use(authenticate, authorize(ROLES.ADMIN));
 analyticsRoutes.get('/overview', asyncHandler(analyticsController.overview));
 analyticsRoutes.get('/orders/:id/delay', validate(orderIdParam, 'params'), asyncHandler(analyticsController.orderDelay));
+analyticsRoutes.get('/orders/:id/delay/ai', validate(orderIdParam, 'params'), asyncHandler(analyticsController.orderDelayAI));
 analyticsRoutes.post('/delays/scan', asyncHandler(analyticsController.scanDelays));

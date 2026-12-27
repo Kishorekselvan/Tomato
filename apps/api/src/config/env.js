@@ -66,6 +66,12 @@ const schema = z.object({
   OUTBOX_POLL_MS: num(250),
   OUTBOX_BATCH_SIZE: num(200),
   OUTBOX_MAX_ATTEMPTS: num(10),
+  // Gemini AI Support
+  GEMINI_API_KEY: z.string().optional().default(''),
+  GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
+  GEMINI_ENABLED: bool(true),
+  GEMINI_TIMEOUT_MS: num(15_000),
+  GEMINI_MAX_TOOL_ITERATIONS: num(5),
 });
 
 const parsed = schema.safeParse(process.env);

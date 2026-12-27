@@ -8,6 +8,11 @@ export const analyticsController = {
     if (!result) throw Errors.notFound('Order');
     res.json(result);
   },
+  orderDelayAI: async (req, res) => {
+    const result = await senseService.classifyDelayWithAI(req.params.id);
+    if (!result) throw Errors.notFound('Order');
+    res.json(result);
+  },
   scanDelays: async (_req, res) => {
     const out = await senseService.scanActiveOrders();
     const results = Array.isArray(out) ? out : out.results || [];

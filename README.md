@@ -11,7 +11,48 @@ Production-style food delivery dispatch, rider assignment, live tracking, **Toma
 - **Redis GEO & Presence**: `GEOADD` / `GEOSEARCH` for nearest-rider lookup, 60-second online presence detection, and periodic MongoDB location snapshots.
 - **Live Tracking & ETA**: Authenticated Socket.IO rooms (`order:<orderId>`) with `@socket.io/redis-adapter`, SSE stream (`GET /api/orders/:id/track`), and smoothed Haversine-detour ETA.
 - **Tomato Sense**: Deterministic SLA delay detection (`RESTAURANT_PREPARATION_DELAY`, `RIDER_STATIONARY`, `TRAFFIC_DELAY`, `LONG_DISTANCE`, `RIDER_DISCONNECTED`) and explainable dispatch decisions.
-- **Tomato Intelligence Engine (Customer Support)**: Deterministic, tool-driven support engine (`POST /api/support/ask`) with intent classification (`WHERE_IS_MY_ORDER`, `WHY_IS_MY_ORDER_LATE`, `WHEN_WILL_MY_ORDER_ARRIVE`, `WHAT_IS_MY_ORDER_STATUS`, `ORDER_TIMELINE`, `UNKNOWN`), ownership-verified tools (`getOrderStatus`, `getRiderLocation`, `getOrderETA`, `getOrderTimeline`, `getDelayReason`), fact validation, and grounded response generation — with **zero external LLM or AI API dependencies**.
+- **Tomato Intelligence Engine (Customer Support)**: Gemini-powered (`@google/genai`) conversational support (`POST /api/support/ask`) with genuine AI function calling over ownership-verified backend tools (`getOrderStatus`, `getRiderLocation`, `getOrderETA`, `getOrderTimeline`, `getDelayReason`), multi-turn server-side conversation history, strict allowlist/argument validation, and safe fallback when Gemini is disabled or unavailable.
+
+## Gemini AI Customer Support & Delay Classification
+
+### 1. Creating a Gemini API Key (Google AI Studio)
+1. Open [Google AI Studio](https://aistudio.google.com/apikey) and sign in with your Google account.
+2. Click **Create API Key**, select or create a Google Cloud project, and copy the generated key.
+3. Never commit the key to Git or expose it in `apps/web` / GitHub Pages environment variables.
+
+### 2. Environment Variables (Backend Only)
+```env
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-3.8-flash
+GEMINI_ENABLED=true
+GEMINI_TIMEOUT_MS=15000
+GEMINI_MAX_TOOL_ITERATIONS=5
+```
+Set `GEMINI_ENABLED=false` (or omit `GEMINI_API_KEY`) to disable Gemini calls while keeping `POST /api/support/ask` safely operational with verified order status fallback.
+
+### 3. How Tool Calling Works
+1. `POST /api/support/ask` authenticates the JWT user (`CUSTOMER` or `ADMIN`) and verifies order ownership before any Gemini call.
+2. Gemini receives the question, bounded server-side conversation history (`conversation_id` scoped per `actorId + orderId`), and the 5 allowlisted `FunctionDeclaration` schemas.
+3. Gemini requests only the backend tools needed (`getOrderStatus`, `getRiderLocation`, `getOrderETA`, `getOrderTimeline`, `getDelayReason`), which execute exclusively on the server against MongoDB/Redis.
+4. `GET /api/analytics/orders/:id/delay/ai` (Admin) classifies Tomato Sense telemetry into structured JSON (`delay_detected`, `delay_category`, `explanation`, `evidence`, `confidence`) without manufacturing evidence.
+
+### 4. Testing AI Support
+```bash
+# Unit tests with mocked Gemini client (12 cases)
+NODE_ENV=test JWT_SECRET=test-jwt-secret-must-be-at-least-32-chars WEBHOOK_SECRET=whsec_test_secret_12345 \
+  node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit apps/api/tests/gemini.support.test.js
+
+# Optional live Gemini integration test (requires real GEMINI_API_KEY)
+GEMINI_API_KEY=your_key node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit apps/api/tests/gemini.live.test.js
+```
+
+### 5. Deploying on Render (API Service)
+In your Render API service **Environment** settings, add:
+- `GEMINI_API_KEY` = your Google AI Studio API key (marked as secret)
+- `GEMINI_MODEL` = `gemini-3.8-flash`
+- `GEMINI_ENABLED` = `true`
+
+Do **not** add `GEMINI_API_KEY` to GitHub Pages / `apps/web` build variables.
 
 ## Tech Stack
 Node.js 22 (ESM) · Express · MongoDB 8 (Replica Set) + Mongoose · Redis + ioredis · BullMQ · Socket.IO + Redis Adapter · Zod · Swagger/OpenAPI · Jest + Supertest · React + Vite · Docker & Docker Compose.

@@ -1,3 +1,4 @@
+import { Type } from '@google/genai';
 import {
   ACTIVE_ORDER_STATUSES,
   DELAY_REASONS,
@@ -7,6 +8,8 @@ import {
 } from '#shared/constants/index.js';
 import { SOCKET_EVENTS, ROOMS } from '#shared/events/index.js';
 import { env } from '../../config/env.js';
+import { logger } from '../../config/logger.js';
+import { getGeminiClient, isGeminiConfigured, withGeminiTimeout } from '../../infrastructure/ai/gemini.client.js';
 import { haversineKm } from '../../shared/geo.js';
 import {
   getLastSeen,
@@ -238,6 +241,117 @@ export const senseService = {
     const order = await Order.findById(orderId).lean();
     if (!order) return null;
     return this.evaluateOrder(order);
+  },
+
+  async classifyDelayWithAI(orderId) {
+    const delayData = await this.getOrderDelay(orderId);
+    if (!delayData) return null;
+
+    const ALLOWED_CATEGORIES = [
+      'RESTAURANT_PREPARATION_DELAY',
+      'RIDER_ASSIGNMENT_DELAY',
+      'RIDER_TRAVEL_DELAY',
+      'CUSTOMER_UNAVAILABLE',
+      'PAYMENT_DELAY',
+      'UNKNOWN',
+    ];
+
+    const fallbackCategory = (() => {
+      if (!delayData.delay_detected) return 'UNKNOWN';
+      if (delayData.reason === DELAY_REASONS.RESTAURANT_PREPARATION_DELAY) return 'RESTAURANT_PREPARATION_DELAY';
+      if (delayData.reason === DELAY_REASONS.DISPATCH_DELAY) return 'RIDER_ASSIGNMENT_DELAY';
+      if (
+        [
+          DELAY_REASONS.RIDER_STATIONARY,
+          DELAY_REASONS.TRAFFIC_DELAY,
+          DELAY_REASONS.LONG_DISTANCE,
+          DELAY_REASONS.RIDER_DISCONNECTED,
+        ].includes(delayData.reason)
+      ) {
+        return 'RIDER_TRAVEL_DELAY';
+      }
+      return 'UNKNOWN';
+    })();
+
+    const client = getGeminiClient();
+    if (!client || !isGeminiConfigured()) {
+      return {
+        order_id: delayData.order_id,
+        delay_detected: Boolean(delayData.delay_detected),
+        delay_category: fallbackCategory,
+        explanation: delayData.delay_detected
+          ? `Delay detected (${fallbackCategory}) based on operational telemetry.`
+          : 'No operational delay detected for this order.',
+        evidence: delayData.evidence,
+        confidence: delayData.delay_detected ? 0.75 : 0.9,
+      };
+    }
+
+    try {
+      const response = await withGeminiTimeout(
+        client.models.generateContent({
+          model: env.GEMINI_MODEL,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text:
+                    'Classify the operational delay from the following verified Tomato Sense telemetry. ' +
+                    'Do not invent evidence. Only summarize the provided evidence.\n' +
+                    JSON.stringify({
+                      delay_detected: delayData.delay_detected,
+                      reason: delayData.reason,
+                      predicted_delay_minutes: delayData.predicted_delay_minutes,
+                      evidence: delayData.evidence,
+                    }),
+                },
+              ],
+            },
+          ],
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                delay_category: { type: Type.STRING, enum: ALLOWED_CATEGORIES },
+                explanation: { type: Type.STRING },
+                confidence: { type: Type.NUMBER },
+              },
+              required: ['delay_category', 'explanation', 'confidence'],
+            },
+          },
+        }),
+      );
+
+      const parsed = JSON.parse(response?.text || '{}');
+      const category = ALLOWED_CATEGORIES.includes(parsed.delay_category) ? parsed.delay_category : fallbackCategory;
+      const confidence =
+        typeof parsed.confidence === 'number' && parsed.confidence >= 0 && parsed.confidence <= 1
+          ? +parsed.confidence.toFixed(2)
+          : 0.75;
+
+      return {
+        order_id: delayData.order_id,
+        delay_detected: Boolean(delayData.delay_detected),
+        delay_category: category,
+        explanation: String(parsed.explanation || 'Operational telemetry evaluated.'),
+        evidence: delayData.evidence,
+        confidence,
+      };
+    } catch (err) {
+      logger.warn({ err: err.message, orderId }, 'Gemini delay classification failed; using telemetry fallback');
+      return {
+        order_id: delayData.order_id,
+        delay_detected: Boolean(delayData.delay_detected),
+        delay_category: fallbackCategory,
+        explanation: delayData.delay_detected
+          ? `Delay detected (${fallbackCategory}) based on operational telemetry.`
+          : 'No operational delay detected for this order.',
+        evidence: delayData.evidence,
+        confidence: 0.7,
+      };
+    }
   },
 
   async getDashboardOverview({ ordersLimit = 100, ridersLimit = 200 } = {}) {

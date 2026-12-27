@@ -100,8 +100,16 @@ export const api = {
   orderTimeline: (token, id) => requestJson(`/api/orders/${id}/timeline`, { token }),
   transitionOrder: (token, id, status, reason) =>
     requestJson(`/api/orders/${id}/status`, { method: 'POST', token, body: { status, ...(reason ? { reason } : {}) } }),
-  askIntelligence: (token, question, orderId) =>
-    requestJson('/api/support/ask', { method: 'POST', token, body: { question, order_id: orderId } }),
+  askIntelligence: (token, question, orderId, conversationId) =>
+    requestJson('/api/support/ask', {
+      method: 'POST',
+      token,
+      body: {
+        question,
+        order_id: orderId,
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+      },
+    }),
   health: () => requestJson('/health'),
   ready: () => requestJson('/ready'),
 };

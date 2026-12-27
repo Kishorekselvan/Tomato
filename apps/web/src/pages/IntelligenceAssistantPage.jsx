@@ -20,11 +20,14 @@ export function IntelligenceAssistantPage() {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
   const [messages, setMessages] = useState([]);
+  const [conversationByOrder, setConversationByOrder] = useState({});
   const [latestResponse, setLatestResponse] = useState(null);
 
   const effectiveOrderId = orderId || orders[0]?.id || '';
+  const activeConversationId = effectiveOrderId ? conversationByOrder[effectiveOrderId] : undefined;
 
   const sendQuestion = async (text) => {
+    if (loading) return;
     const q = text.trim();
     if (!q || !effectiveOrderId) {
       setErr(!effectiveOrderId ? 'Select or enter an Order ID first.' : 'Enter a question.');
@@ -32,11 +35,14 @@ export function IntelligenceAssistantPage() {
     }
     setErr('');
     setLoading(true);
-    setMessages((prev) => [...prev, { role: 'user', text: q, at: new Date().toLocaleTimeString() }]);
+    setMessages((prev) => [...prev, { role: 'user', text: q, orderId: effectiveOrderId, at: new Date().toLocaleTimeString() }]);
     setQuestion('');
 
     try {
-      const res = await api.askIntelligence(token, q, effectiveOrderId);
+      const res = await api.askIntelligence(token, q, effectiveOrderId, activeConversationId);
+      if (res.conversation_id) {
+        setConversationByOrder((prev) => ({ ...prev, [effectiveOrderId]: res.conversation_id }));
+      }
       setLatestResponse(res);
       setMessages((prev) => [
         ...prev,
@@ -44,6 +50,7 @@ export function IntelligenceAssistantPage() {
           role: 'assistant',
           text: res.answer,
           intent: res.intent,
+          provider: res.ai_provider,
           toolsUsed: res.tools_used || [],
           at: new Date(res.generated_at || Date.now()).toLocaleTimeString(),
         },
@@ -55,11 +62,29 @@ export function IntelligenceAssistantPage() {
     }
   };
 
+  const resetConversation = () => {
+    setMessages([]);
+    setLatestResponse(null);
+    setErr('');
+    if (effectiveOrderId) {
+      setConversationByOrder((prev) => {
+        const next = { ...prev };
+        delete next[effectiveOrderId];
+        return next;
+      });
+    }
+  };
+
   return (
     <div className="page-container">
       <PageHeader
         title="Tomato Intelligence Assistant"
-        subtitle="Deterministic, tool-driven operational assistant backed by live MongoDB & Redis telemetry (zero external LLMs)."
+        subtitle="Gemini-powered conversational support grounded in verified MongoDB & Redis tool calls."
+        actions={
+          <button type="button" className="btn btn-sm" onClick={resetConversation} disabled={loading || messages.length === 0}>
+            New Conversation
+          </button>
+        }
       />
 
       <div className="split-grid">
@@ -108,7 +133,7 @@ export function IntelligenceAssistantPage() {
                 <Bot size={28} style={{ color: 'var(--accent-orange)', marginBottom: 8 }} />
                 <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Ask about any order</div>
                 <div style={{ fontSize: 13, marginTop: 4 }}>
-                  Questions are classified deterministically and answered strictly from verified backend tool outputs.
+                  Gemini selects controlled backend tools and answers strictly from verified order telemetry.
                 </div>
               </div>
             ) : (
