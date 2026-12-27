@@ -13,11 +13,14 @@ import { LoadingSkeleton } from '../components/LoadingSkeleton.jsx';
 import { ErrorState } from '../components/ErrorState.jsx';
 
 export function LiveOrdersPage({ initialOrderId = null, onClearInitialOrder }) {
-  const { token, overview, restaurants, eventsLog, globalSearch, refresh } = useOps();
+  const { token, overview, restaurants, loading, eventsLog, globalSearch, refresh } = useOps();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [restaurantFilter, setRestaurantFilter] = useState('ALL');
+  const [dateFilter, setDateFilter] = useState('ALL');
   const [sortOrder, setSortOrder] = useState('newest');
+  const [page, setPage] = useState(1);
+  const pageSize = 10;
   const [selectedOrderId, setSelectedOrderId] = useState(initialOrderId);
   const [orderDetail, setOrderDetail] = useState(null);
   const [timeline, setTimeline] = useState([]);
@@ -59,10 +62,19 @@ export function LiveOrdersPage({ initialOrderId = null, onClearInitialOrder }) {
 
   const rows = useMemo(() => {
     const q = (search || globalSearch).trim().toLowerCase();
+    const nowMs = Date.now();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
     const list = [...(overview?.recent_orders || overview?.orders || [])];
     const filtered = list.filter((o) => {
       if (statusFilter !== 'ALL' && o.status !== statusFilter) return false;
       if (restaurantFilter !== 'ALL' && o.restaurant_id !== restaurantFilter) return false;
+      if (dateFilter !== 'ALL' && o.created_at) {
+        const createdMs = new Date(o.created_at).getTime();
+        if (dateFilter === 'TODAY' && createdMs < startOfToday.getTime()) return false;
+        if (dateFilter === 'LAST_24H' && nowMs - createdMs > 24 * 3600_000) return false;
+        if (dateFilter === 'LAST_7D' && nowMs - createdMs > 7 * 24 * 3600_000) return false;
+      }
       if (!q) return true;
       return o.id.toLowerCase().includes(q) || (o.rider_name || o.rider_id || '').toLowerCase().includes(q);
     });
@@ -72,7 +84,18 @@ export function LiveOrdersPage({ initialOrderId = null, onClearInitialOrder }) {
       return sortOrder === 'newest' ? db - da : da - db;
     });
     return filtered;
-  }, [overview, search, globalSearch, statusFilter, restaurantFilter, sortOrder]);
+  }, [overview, search, globalSearch, statusFilter, restaurantFilter, dateFilter, sortOrder]);
+
+  const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const pagedRows = rows.slice((page - 1) * pageSize, page * pageSize);
+
+  if (loading && !overview) {
+    return (
+      <div className="page-container">
+        <LoadingSkeleton rows={6} height={36} />
+      </div>
+    );
+  }
 
   const handleCancelOrder = async () => {
     if (!orderDetail) return;
@@ -100,11 +123,11 @@ export function LiveOrdersPage({ initialOrderId = null, onClearInitialOrder }) {
       />
 
       <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
-        <SearchInput value={search} onChange={setSearch} placeholder="Search by order ID or rider..." />
+        <SearchInput value={search} onChange={(v) => { setSearch(v); setPage(1); }} placeholder="Search by order ID or rider..." />
         <FilterDropdown
           label="Status"
           value={statusFilter}
-          onChange={setStatusFilter}
+          onChange={(v) => { setStatusFilter(v); setPage(1); }}
           options={[
             { value: 'ALL', label: 'All Statuses' },
             { value: 'PENDING_PAYMENT', label: 'PENDING_PAYMENT' },
@@ -119,16 +142,27 @@ export function LiveOrdersPage({ initialOrderId = null, onClearInitialOrder }) {
         <FilterDropdown
           label="Restaurant"
           value={restaurantFilter}
-          onChange={setRestaurantFilter}
+          onChange={(v) => { setRestaurantFilter(v); setPage(1); }}
           options={[
             { value: 'ALL', label: 'All Restaurants' },
             ...restaurants.map((r) => ({ value: r.id, label: r.name })),
           ]}
         />
         <FilterDropdown
+          label="Date"
+          value={dateFilter}
+          onChange={(v) => { setDateFilter(v); setPage(1); }}
+          options={[
+            { value: 'ALL', label: 'All Dates' },
+            { value: 'TODAY', label: 'Today' },
+            { value: 'LAST_24H', label: 'Last 24 Hours' },
+            { value: 'LAST_7D', label: 'Last 7 Days' },
+          ]}
+        />
+        <FilterDropdown
           label="Sort"
           value={sortOrder}
-          onChange={setSortOrder}
+          onChange={(v) => { setSortOrder(v); setPage(1); }}
           options={[
             { value: 'newest', label: 'Newest First' },
             { value: 'oldest', label: 'Oldest First' },
@@ -138,10 +172,10 @@ export function LiveOrdersPage({ initialOrderId = null, onClearInitialOrder }) {
 
       <div className="card">
         <DataTable
-          rows={rows}
+          rows={pagedRows}
           onRowClick={(r) => setSelectedOrderId(r.id)}
           emptyTitle="No orders match the active filters"
-          emptyDescription="Adjust status, restaurant, or search filters to view orders."
+          emptyDescription="Adjust status, restaurant, date, or search filters to view orders."
           columns={[
             { key: 'id', label: 'Order ID', render: (r) => <span className="mono">{r.id}</span> },
             { key: 'restaurant', label: 'Restaurant', render: (r) => restMap.get(r.restaurant_id) || r.restaurant_id?.slice(-6) || '—' },
@@ -152,6 +186,21 @@ export function LiveOrdersPage({ initialOrderId = null, onClearInitialOrder }) {
             { key: 'created_at', label: 'Created', render: (r) => new Date(r.created_at).toLocaleString() },
           ]}
         />
+        {rows.length > pageSize && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
+            <span>
+              Page {page} of {totalPages} ({rows.length} orders)
+            </span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn btn-sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+                Previous
+              </button>
+              <button type="button" className="btn btn-sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       <DetailDrawer

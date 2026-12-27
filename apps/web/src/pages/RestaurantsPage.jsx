@@ -6,9 +6,11 @@ import { FilterDropdown } from '../components/FilterDropdown.jsx';
 import { DataTable } from '../components/DataTable.jsx';
 import { StatusBadge } from '../components/StatusBadge.jsx';
 import { DetailDrawer } from '../components/DetailDrawer.jsx';
+import { LoadingSkeleton } from '../components/LoadingSkeleton.jsx';
+import { ErrorState } from '../components/ErrorState.jsx';
 
 export function RestaurantsPage() {
-  const { restaurants, overview, globalSearch } = useOps();
+  const { restaurants, restaurantsError, loading, overview, globalSearch, refresh } = useOps();
   const [search, setSearch] = useState('');
   const [openFilter, setOpenFilter] = useState('ALL');
   const [selected, setSelected] = useState(null);
@@ -41,12 +43,22 @@ export function RestaurantsPage() {
       });
   }, [restaurants, orderCountsByRestaurant, search, globalSearch, openFilter]);
 
+  if (loading && restaurants.length === 0) {
+    return (
+      <div className="page-container">
+        <LoadingSkeleton rows={5} height={36} />
+      </div>
+    );
+  }
+
   return (
     <div className="page-container">
       <PageHeader
         title="Restaurant Partners"
         subtitle="Live partner availability, preparation SLAs, and active order load from MongoDB."
       />
+
+      {restaurantsError && <ErrorState title="Failed to load restaurants" message={restaurantsError} onRetry={refresh} />}
 
       <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
         <SearchInput value={search} onChange={setSearch} placeholder="Search restaurant name, ID, address..." />

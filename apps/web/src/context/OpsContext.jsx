@@ -9,6 +9,7 @@ export function OpsProvider({ children }) {
   const [user, setUser] = useState(null);
   const [overview, setOverview] = useState(null);
   const [restaurants, setRestaurants] = useState([]);
+  const [restaurantsError, setRestaurantsError] = useState(null);
   const [loading, setLoading] = useState(false);
   const [eventsLog, setEventsLog] = useState([]);
   const [error, setError] = useState(null);
@@ -31,13 +32,19 @@ export function OpsProvider({ children }) {
   const refresh = useCallback(async () => {
     if (!token) return;
     try {
-      const [ovData, restData] = await Promise.all([
+      const [ovData, restRes] = await Promise.all([
         api.overview(token),
-        api.restaurants().catch(() => ({ restaurants: [] })),
+        api.restaurants().then(
+          (data) => ({ ok: true, data }),
+          (err) => ({ ok: false, err }),
+        ),
       ]);
       setOverview(ovData);
-      if (Array.isArray(restData?.restaurants)) {
-        setRestaurants(restData.restaurants);
+      if (restRes.ok && Array.isArray(restRes.data?.restaurants)) {
+        setRestaurants(restRes.data.restaurants);
+        setRestaurantsError(null);
+      } else if (!restRes.ok) {
+        setRestaurantsError(restRes.err?.message || 'Unable to load restaurants.');
       }
       setError(null);
     } catch (err) {
@@ -106,6 +113,7 @@ export function OpsProvider({ children }) {
         user,
         overview,
         restaurants,
+        restaurantsError,
         loading,
         eventsLog,
         connected,

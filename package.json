@@ -20,6 +20,7 @@
     "simulate": "node scripts/simulate-deliveries.js",
     "benchmark": "node scripts/benchmark.js",
     "verify:deploy": "node scripts/verify-deployment.js",
+    "test:e2e": "node scripts/e2e-smoke.mjs",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit",
     "test:race": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit apps/api/tests/race.test.js apps/api/tests/concurrency apps/api/tests/reliability",
     "test:infra:up": "docker compose -f docker-compose.test.yml up -d mongo-test mongo-test-init redis-test",
@@ -50,6 +51,7 @@
   },
   "devDependencies": {
     "jest": "^29.7.0",
+    "playwright": "^1.66.1",
     "socket.io-client": "^4.8.1",
     "supertest": "^7.0.0"
   }
