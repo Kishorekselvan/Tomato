@@ -22,7 +22,7 @@ const schema = z.object({
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
   JWT_EXPIRES_IN: z.string().default('12h'),
   BCRYPT_ROUNDS: num(10),
-  CORS_ORIGINS: z.string().default('*'),
+  CORS_ORIGINS: z.string().default('http://localhost:5173'),
   TRUST_PROXY: z.string().default('loopback'),
   RATE_LIMIT_WINDOW_MS: num(60_000),
   RATE_LIMIT_MAX: num(6000),

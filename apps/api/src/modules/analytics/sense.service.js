@@ -242,9 +242,12 @@ export const senseService = {
 
   async getDashboardOverview({ ordersLimit = 100, ridersLimit = 200 } = {}) {
     const [
+      totalOrdersCount,
       activeOrdersCount,
+      deliveredOrdersCount,
       awaitingAssignmentCount,
       activeOrders,
+      recentOrders,
       riders,
       onlineRiderIds,
       pendingOffers,
@@ -252,10 +255,15 @@ export const senseService = {
       recentOffers,
       deliveredStats,
       offerStats,
+      statusAgg,
+      hourlyAgg,
     ] = await Promise.all([
+      Order.countDocuments({}),
       Order.countDocuments({ status: { $in: ACTIVE_ORDER_STATUSES } }),
+      Order.countDocuments({ status: ORDER_STATUS.DELIVERED }),
       Order.countDocuments({ status: ORDER_STATUS.READY, assignedRiderId: null }),
       Order.find({ status: { $in: ACTIVE_ORDER_STATUSES } }).sort({ createdAt: -1 }).limit(ordersLimit).lean(),
+      Order.find({}).sort({ createdAt: -1 }).limit(ordersLimit).lean(),
       Rider.find({}).limit(ridersLimit).lean(),
       listOnlineRiderIds(),
       Offer.find({ status: OFFER_STATUS.PENDING, expiresAt: { $gt: new Date() } }).sort({ createdAt: -1 }).limit(50).lean(),
@@ -272,6 +280,18 @@ export const senseService = {
         },
       ]),
       Offer.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
+      Order.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
+      Order.aggregate([
+        { $match: { createdAt: { $gte: new Date(Date.now() - 24 * 3600 * 1000) } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%H:00', date: '$createdAt' } },
+            orders: { $sum: 1 },
+            delivered: { $sum: { $cond: [{ $eq: ['$status', ORDER_STATUS.DELIVERED] }, 1, 0] } },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ]),
     ]);
 
     const onlineSet = new Set(onlineRiderIds);
@@ -279,11 +299,18 @@ export const senseService = {
 
     let totalCapacity = 0;
     let availableCapacity = 0;
+    let busyRiders = 0;
+    const riderNameMap = new Map();
     const riderList = riders.map((r) => {
       const id = String(r._id);
+      riderNameMap.set(id, r.name);
       const free = Math.max(0, r.capacity - r.activeOrders - r.reservedSlots);
       totalCapacity += r.capacity;
-      if (onlineSet.has(id)) availableCapacity += free;
+      if (onlineSet.has(id)) {
+        availableCapacity += free;
+        if (r.activeOrders > 0) busyRiders += 1;
+      }
+      const loc = riderLocations.get(id) ?? null;
       return {
         id,
         name: r.name,
@@ -292,7 +319,9 @@ export const senseService = {
         active_orders: r.activeOrders,
         reserved_slots: r.reservedSlots,
         available_capacity: free,
-        location: riderLocations.get(id) ?? r.lastKnownLocation ?? null,
+        stats: r.stats || {},
+        location: loc,
+        last_known_location: r.lastKnownLocation ?? null,
       };
     });
 
@@ -303,32 +332,47 @@ export const senseService = {
       (offerCountMap[OFFER_STATUS.EXPIRED] || 0) +
       (offerCountMap[OFFER_STATUS.REJECTED] || 0);
 
-    const avgDeliveryMinutes = deliveredStats[0]?.avgMs ? +(deliveredStats[0].avgMs / 60_000).toFixed(1) : 0;
+    const avgDeliveryMinutes = deliveredStats[0]?.avgMs ? +(deliveredStats[0].avgMs / 60_000).toFixed(1) : null;
+    const statusDistribution = Object.fromEntries(statusAgg.map((s) => [s._id, s.count]));
+
+    const mapOrder = (o) => ({
+      id: String(o._id),
+      status: o.status,
+      total: o.total,
+      currency: o.currency || 'INR',
+      customer_id: o.customerId ? String(o.customerId) : null,
+      restaurant_id: o.restaurantId ? String(o.restaurantId) : null,
+      rider_id: o.assignedRiderId ? String(o.assignedRiderId) : null,
+      rider_name: o.assignedRiderId ? riderNameMap.get(String(o.assignedRiderId)) || null : null,
+      eta_minutes: o.eta?.minutes ?? null,
+      pickup_location: o.pickupLocation,
+      delivery_location: o.deliveryLocation,
+      created_at: o.createdAt,
+      updated_at: o.updatedAt,
+    });
 
     return {
       metrics: {
+        total_orders: totalOrdersCount,
         active_orders: activeOrdersCount,
+        delivered_orders: deliveredOrdersCount,
         awaiting_assignment: awaitingAssignmentCount,
         online_riders: onlineRiderIds.length,
+        available_riders: riderList.filter((r) => r.online && r.available_capacity > 0).length,
+        busy_riders: busyRiders,
         total_riders: riders.length,
         total_capacity: totalCapacity,
         available_capacity: availableCapacity,
         pending_offers: pendingOffers.length,
         delayed_orders: delayedAlerts.length,
         assignment_success_rate:
-          totalResolvedOffers > 0 ? +((acceptedOffers / totalResolvedOffers) * 100).toFixed(1) : 100,
+          totalResolvedOffers > 0 ? +((acceptedOffers / totalResolvedOffers) * 100).toFixed(1) : null,
         average_delivery_minutes: avgDeliveryMinutes,
       },
-      orders: activeOrders.map((o) => ({
-        id: String(o._id),
-        status: o.status,
-        total: o.total,
-        rider_id: o.assignedRiderId ? String(o.assignedRiderId) : null,
-        eta_minutes: o.eta?.minutes ?? null,
-        pickup_location: o.pickupLocation,
-        delivery_location: o.deliveryLocation,
-        created_at: o.createdAt,
-      })),
+      status_distribution: statusDistribution,
+      orders_over_time: hourlyAgg.map((h) => ({ hour: h._id, orders: h.orders, delivered: h.delivered })),
+      orders: activeOrders.map(mapOrder),
+      recent_orders: recentOrders.map(mapOrder),
       riders: riderList,
       pending_offers: pendingOffers.map((o) => ({
         offer_id: String(o._id),

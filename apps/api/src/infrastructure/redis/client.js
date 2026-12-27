@@ -15,10 +15,12 @@ function retryStrategy(times) {
  * on its connections, which is also what we want for pub/sub subscribers.
  */
 export function createRedisConnection(name = 'default', { forBullMQ = false } = {}) {
+  const isTls = env.REDIS_URL.startsWith('rediss://');
   const conn = new Redis(env.REDIS_URL, {
     connectionName: `tomato:${name}`,
     maxRetriesPerRequest: forBullMQ ? null : 3,
     enableReadyCheck: true,
+    tls: isTls ? {} : undefined,
     retryStrategy,
     reconnectOnError: (err) => err.message.includes('READONLY'),
   });

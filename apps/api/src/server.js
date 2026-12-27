@@ -18,8 +18,8 @@ async function start() {
   server = http.createServer(app);
   await initRealtime(server);
 
-  await new Promise((resolve) => server.listen(env.PORT, resolve));
-  logger.info({ port: env.PORT, env: env.NODE_ENV }, 'Tomato Live API listening');
+  await new Promise((resolve) => server.listen(env.PORT, '0.0.0.0', resolve));
+  logger.info({ port: env.PORT, host: '0.0.0.0', env: env.NODE_ENV }, 'Tomato Live API listening');
 }
 
 async function shutdown(signal) {
