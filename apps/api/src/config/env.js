@@ -19,6 +19,7 @@ const schema = z.object({
   LOG_LEVEL: z.string().default('info'),
   MONGO_URI: z.string().default('mongodb://localhost:27017/tomato_live?replicaSet=rs0'),
   REDIS_URL: z.string().default('redis://localhost:6379'),
+  REDIS_HOST: z.string().optional(),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
   JWT_EXPIRES_IN: z.string().default('12h'),
   BCRYPT_ROUNDS: num(10),

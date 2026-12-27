@@ -16,11 +16,21 @@ function retryStrategy(times) {
  */
 export function createRedisConnection(name = 'default', { forBullMQ = false } = {}) {
   const isTls = env.REDIS_URL.startsWith('rediss://');
+  let servername = env.REDIS_HOST || undefined;
+  if (!servername && isTls) {
+    try {
+      servername = new URL(env.REDIS_URL).hostname;
+    } catch {
+      servername = undefined;
+    }
+  }
+  const tls = isTls ? { ...(servername ? { servername } : {}) } : undefined;
+
   const conn = new Redis(env.REDIS_URL, {
     connectionName: `tomato:${name}`,
     maxRetriesPerRequest: forBullMQ ? null : 3,
     enableReadyCheck: true,
-    tls: isTls ? {} : undefined,
+    tls,
     retryStrategy,
     reconnectOnError: (err) => err.message.includes('READONLY'),
   });
